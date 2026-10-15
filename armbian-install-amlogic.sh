@@ -119,6 +119,25 @@ MNT_TGT_BOOT="${WORK_DIR}/tgt_boot"
 MNT_TGT_ROOT="${WORK_DIR}/tgt_root"
 
 # ------------------------------------------------------------------------------
+# PRE-FLIGHT SPACE CHECK WORKSPACE
+# Kept apart from the install mount points above so it is easy to debug.
+# Everything inside is created/mounted only while check_space_requirements runs.
+# ------------------------------------------------------------------------------
+CHECK_DIR="${WORK_DIR}/space_check"
+MNT_CHECK_BOOT="${CHECK_DIR}/src_boot"
+MNT_CHECK_ROOT="${CHECK_DIR}/src_root"
+CHECK_DST_DIR="${CHECK_DIR}/dst"     # empty dummy destination for rsync --dry-run
+
+# ------------------------------------------------------------------------------
+# RSYNC OPTIONS (single source of truth)
+# The real copy (PHASE 3) and the space-check dry-run both expand these arrays,
+# so the dry-run is guaranteed to use exactly the same flags and excludes.
+# ------------------------------------------------------------------------------
+RSYNC_BOOT_OPTS=(-rtHL --no-owner --no-group --no-perms)
+RSYNC_ROOT_OPTS=(-aAXv --delete
+    --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found"})
+
+# ------------------------------------------------------------------------------
 # CLEANUP FUNCTION
 # Unmounts all partitions and removes temporary directories.
 # Called on exit (trap) or when an error occurs.
@@ -128,13 +147,222 @@ cleanup_mounts() {
 
     if [ -z "$WORK_DIR" ]; then return; fi
 
-    umount "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
-    
-    umount -l "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
+    umount "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
+
+    umount -l "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null    
 
     if [ -d "$WORK_DIR" ]; then
         rmdir "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR" 2>/dev/null
     fi
+
+}
+
+# ------------------------------------------------------------------------------
+# PRE-FLIGHT SPACE CHECK
+# Verifies, BEFORE any destructive operation, that the data to be copied fits in
+# the target layout: [OFFSET_START][BOOT][ROOT = remaining space].
+#
+#   BOOT: always measured with rsync --dry-run (RSYNC_BOOT_OPTS). There is no
+#         shortcut because -L can copy symlinked content more than once, so the
+#         size of the source partition is not an upper bound.
+#   ROOT: 1) shortcut: if the WHOLE source ROOT partition fits in the target
+#            ROOT minus the headroom, the data fits for sure and the file tree
+#            is never read.
+#         2) otherwise rsync --dry-run (RSYNC_ROOT_OPTS) measures the real cost.
+#
+# Both dry-runs read the source partitions mounted on their own (MNT_CHECK_*),
+# exactly like PHASE 3 mounts them, so the file tree is the one the real copy
+# will see (no submounts of the running system).
+#
+# rsync reports bytes of data, not disk blocks. For ROOT an allowance per file
+# and per directory is added for block rounding; ext4 metadata is covered by
+# treating only part of the partition as usable.
+#
+# Globals used: TARGET_DISK P2_START BOOT_SIZE_MB ACTUAL_BOOT ACTUAL_ROOT
+#               CHECK_DIR MNT_CHECK_BOOT MNT_CHECK_ROOT CHECK_DST_DIR
+#               RSYNC_BOOT_OPTS RSYNC_ROOT_OPTS BACKTITLE TEMP_LOG
+# Returns 0 if everything fits, 1 otherwise (after showing the reason).
+# ------------------------------------------------------------------------------
+
+fmt_bytes() {
+    numfmt --to=iec-i --suffix=B --round=nearest --format=%.1f "$1" 2>/dev/null || echo "$1 bytes"
+}
+
+# Runs rsync with the given options plus --dry-run --stats against the empty
+# destination and prints ONLY the two summary lines. With -v rsync lists every
+# file; filtering inside the pipe keeps that listing out of memory.
+# Usage: rsync_dry_run_stats <src_dir> <rsync options...>
+rsync_dry_run_stats() {
+    local src="$1"
+    shift
+    LC_ALL=C rsync "$@" --dry-run --stats "$src"/ "$CHECK_DST_DIR"/ 2>>"$TEMP_LOG" \
+        | grep -E '^(Number of files|Total file size)'
+}
+
+space_check_cleanup() {
+    umount "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" 2>/dev/null
+    rmdir "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$CHECK_DST_DIR" "$CHECK_DIR" 2>/dev/null
+}
+
+space_check_fail() {
+    log_error "Pre-flight space check FAILED:$1"
+    dialog --backtitle "$BACKTITLE" \
+           --title "Error" \
+           --ok-label "OK" \
+           --msgbox "\nThe space check failed for $TARGET_DISK:\n$1\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." 18 70
+}
+
+check_space_requirements() {
+
+    # Tunables
+    local ROOT_USABLE_PERCENT=97                   # ext4 metadata (inode tables + journal) is ~3%
+    local ROOT_HEADROOM_BYTES=$((256 * 1048576))   # free space that must remain after the copy
+    local BOOT_USABLE_PERCENT=95                   # FAT tables + cluster rounding
+    local WASTE_PER_FILE=2048                      # average slack per regular file (half a 4KiB block)
+    local WASTE_PER_DIR=4096                       # a directory occupies at least one 4KiB block
+
+    local errors=""
+    local disk_bytes root_cap
+    local boot_stats boot_used boot_avail
+    local src_root_bytes root_stats root_used root_files root_reg root_dirs root_waste root_need root_avail
+
+    # Shown right away: the first calculation (BOOT included) starts below.
+    dialog --backtitle "$BACKTITLE" \
+           --title "Wait" \
+           --infobox "\nCalculating required free space...\n\nThis may take a while. Please wait." 7 60
+
+    log_header "PRE-FLIGHT SPACE CHECK"
+
+    # Fail loudly if called before the source partitions are known
+    if [ -z "$ACTUAL_BOOT" ] || [ -z "$ACTUAL_ROOT" ]; then
+        space_check_fail "\n• Internal error: ACTUAL_BOOT/ACTUAL_ROOT are not defined yet. Define them before calling check_space_requirements."
+        return 1
+    fi
+
+    # --- Target layout ------------------------------------------------------
+    disk_bytes=$(lsblk -b -n -d -o SIZE "$TARGET_DISK" 2>/dev/null | head -n1)
+    [[ "$disk_bytes" =~ ^[0-9]+$ ]] || disk_bytes=0
+    root_cap=$(( disk_bytes - P2_START * 512 ))
+
+    log_debug "Target disk: $disk_bytes bytes | P2_START: $P2_START sectors | target ROOT capacity: $root_cap bytes"
+
+    if [ "$root_cap" -le 0 ]; then
+        space_check_fail "\n• Target disk ($(fmt_bytes "$disk_bytes")) is too small for the partition layout (BOOT: ${BOOT_SIZE_MB}MiB)."
+        return 1
+    fi
+
+    # --- Workspace ----------------------------------------------------------
+    if ! mkdir -p "$MNT_CHECK_BOOT" "$MNT_CHECK_ROOT" "$CHECK_DST_DIR" 2>>"$TEMP_LOG"; then
+
+        space_check_fail "\n• Could not create the workspace: $CHECK_DIR"
+
+        space_check_cleanup
+
+        return 1
+
+    fi
+
+    # --- BOOT: always dry-run -----------------------------------------------
+    boot_avail=$(( BOOT_SIZE_MB * 1048576 * BOOT_USABLE_PERCENT / 100 ))
+    boot_used=""
+
+    log_debug "Mounting source BOOT: $ACTUAL_BOOT -> $MNT_CHECK_BOOT"
+
+    if mount "$ACTUAL_BOOT" "$MNT_CHECK_BOOT" >> "$TEMP_LOG" 2>&1; then
+    
+        log_debug "BOOT dry-run: rsync ${RSYNC_BOOT_OPTS[*]} --dry-run --stats $MNT_CHECK_BOOT/ $CHECK_DST_DIR/"
+    
+        boot_stats=$(rsync_dry_run_stats "$MNT_CHECK_BOOT" "${RSYNC_BOOT_OPTS[@]}")
+    
+        log_debug "BOOT dry-run summary: $(echo "$boot_stats" | tr '\n' ' ')"
+    
+        boot_used=$(echo "$boot_stats" | grep '^Total file size' | tr -dc '0-9')
+    
+        umount "$MNT_CHECK_BOOT" >> "$TEMP_LOG" 2>&1
+    
+    fi
+
+    if [[ "$boot_used" =~ ^[0-9]+$ ]]; then
+
+        log_debug "BOOT: data=$boot_used bytes | usable=$boot_avail bytes"
+
+        if [ "$boot_used" -gt "$boot_avail" ]; then
+            errors+="\n• BOOT: needs $(fmt_bytes "$boot_used") (size as it will be copied), but only $(fmt_bytes "$boot_avail") is usable in the ${BOOT_SIZE_MB}MiB partition."
+        fi
+
+    else
+
+        errors+="\n• BOOT: could not measure the source partition ($ACTUAL_BOOT)."
+
+    fi
+
+    # --- ROOT: shortcut first, dry-run only if needed -----------------------
+    src_root_bytes=$(blockdev --getsize64 "$ACTUAL_ROOT" 2>/dev/null)
+
+    if [[ "$src_root_bytes" =~ ^[0-9]+$ ]] && [ "$src_root_bytes" -le $(( root_cap - ROOT_HEADROOM_BYTES )) ]; then
+
+        log "ROOT: the whole source partition ($src_root_bytes bytes) fits in the target ROOT ($root_cap bytes) minus headroom. Dry-run skipped."
+
+    else
+
+        log_debug "ROOT shortcut not applicable (source partition: ${src_root_bytes:-unknown} bytes | target ROOT: $root_cap bytes). Running rsync --dry-run."
+
+        root_used=""
+
+        log_debug "Mounting source ROOT: $ACTUAL_ROOT -> $MNT_CHECK_ROOT"
+
+        if mount "$ACTUAL_ROOT" "$MNT_CHECK_ROOT" >> "$TEMP_LOG" 2>&1; then
+
+            log_debug "ROOT dry-run: rsync ${RSYNC_ROOT_OPTS[*]} --dry-run --stats $MNT_CHECK_ROOT/ $CHECK_DST_DIR/"
+
+            root_stats=$(rsync_dry_run_stats "$MNT_CHECK_ROOT" "${RSYNC_ROOT_OPTS[@]}")
+
+            log_debug "ROOT dry-run summary: $(echo "$root_stats" | tr '\n' ' ')"
+
+            root_used=$(echo "$root_stats" | grep '^Total file size' | tr -dc '0-9')
+
+            root_files=$(echo "$root_stats" | sed -nE 's/^Number of files: ([0-9,]+).*/\1/p' | tr -d ',')
+
+            root_reg=$(echo "$root_stats" | sed -nE 's/.*reg: ([0-9,]+).*/\1/p' | tr -d ',')
+
+            root_dirs=$(echo "$root_stats" | sed -nE 's/.*dir: ([0-9,]+).*/\1/p' | tr -d ',')
+
+            umount "$MNT_CHECK_ROOT" >> "$TEMP_LOG" 2>&1
+
+        fi
+
+        if [[ "$root_used" =~ ^[0-9]+$ ]]; then
+
+            # rsync counts bytes of data; add block rounding per file/dir (falls back to the
+            # total file count if this rsync version does not print the reg/dir breakdown)
+            root_waste=$(( ${root_reg:-${root_files:-0}} * WASTE_PER_FILE + ${root_dirs:-0} * WASTE_PER_DIR ))
+            root_need=$(( root_used + root_waste + ROOT_HEADROOM_BYTES ))
+            root_avail=$(( root_cap * ROOT_USABLE_PERCENT / 100 ))
+
+            log_debug "ROOT: data=$root_used | block allowance=$root_waste | headroom=$ROOT_HEADROOM_BYTES | need=$root_need | usable=$root_avail (bytes)"
+
+            if [ "$root_need" -gt "$root_avail" ]; then
+                errors+="\n• ROOT: needs $(fmt_bytes "$root_need") ($(fmt_bytes "$root_used") of data + $(fmt_bytes "$root_waste") block allowance + $((ROOT_HEADROOM_BYTES / 1048576))MiB free), but only $(fmt_bytes "$root_avail") is usable on the target."
+            fi
+
+        else
+        
+            errors+="\n• ROOT: could not measure the source partition ($ACTUAL_ROOT)."
+        
+        fi
+
+    fi
+
+    # --- Result -------------------------------------------------------------
+    space_check_cleanup
+
+    if [ -n "$errors" ]; then
+        space_check_fail "$errors"
+        return 1
+    fi
+
+    log "Pre-flight space check passed."
+    return 0
 
 }
 
@@ -569,6 +797,22 @@ log_state "Partition Layout" OFFSET_START BOOT_SIZE_MB BOOT_WIDTH_SECTORS P2_STA
 log_state "Target Configuration" TARGET_DISK ENV_INJECTION SELECTED_PROFILE_NAME
 log_state "Source Identification" ROOT_PART ROOT_DISK
 
+# Source partitions (moved up from the partitioning phase: the space check needs them)
+if [[ "$ROOT_DISK" =~ [0-9]$ ]]; then
+    PART_PREFIX_ROOT="p"
+else
+    PART_PREFIX_ROOT=""
+fi
+
+log_debug "Root disk ends with number: $([[ "$ROOT_DISK" =~ [0-9]$ ]] && echo 'yes' || echo 'no')"
+log_debug "Using partition prefix for root: '$PART_PREFIX_ROOT'"
+
+ACTUAL_BOOT="/dev/${ROOT_DISK}${PART_PREFIX_ROOT}1"
+ACTUAL_ROOT="/dev/${ROOT_DISK}${PART_PREFIX_ROOT}2"
+
+# Verify, before anything destructive happens, that the data fits on the target
+check_space_requirements || exit 1
+
 dialog --colors \
        --backtitle "$BACKTITLE" \
        --title "\Z1\Zb!!! CRITICAL WARNING !!!\Zn" \
@@ -767,18 +1011,6 @@ TARGET_ROOT="${TARGET_DISK}${PART_PREFIX}2"
 log_debug "Target disk ends with number: $([[ "$TARGET_DISK" =~ [0-9]$ ]] && echo 'yes' || echo 'no')"
 log_debug "Using partition prefix for target: '$PART_PREFIX'"
 
-if [[ "$ROOT_DISK" =~ [0-9]$ ]]; then
-    PART_PREFIX_ROOT="p"
-else
-    PART_PREFIX_ROOT=""
-fi
-
-log_debug "Root disk ends with number: $([[ "$ROOT_DISK" =~ [0-9]$ ]] && echo 'yes' || echo 'no')"
-log_debug "Using partition prefix for root: '$PART_PREFIX_ROOT'"
-
-ACTUAL_BOOT="/dev/${ROOT_DISK}${PART_PREFIX_ROOT}1"
-ACTUAL_ROOT="/dev/${ROOT_DISK}${PART_PREFIX_ROOT}2"
-
 log "Target BOOT: $TARGET_BOOT"
 log "Target ROOT: $TARGET_ROOT"
 log "Source BOOT: $ACTUAL_BOOT"
@@ -926,13 +1158,14 @@ log "Starting CP for BOOT partition..."
 BOOT_SRC_SIZE=$(du -sh "$MNT_SRC_BOOT" 2>/dev/null | cut -f1)
 log_debug "Source BOOT size: $BOOT_SRC_SIZE"
 log_debug "Source BOOT contents: $(ls -la $MNT_SRC_BOOT 2>/dev/null | head -20)"
-log_debug "rsync command: rsync -rtHL --no-owner --no-group --no-perms $MNT_SRC_BOOT/ $MNT_TGT_BOOT/"
+log_debug "rsync command: rsync ${RSYNC_BOOT_OPTS[*]} $MNT_SRC_BOOT/ $MNT_TGT_BOOT/"
 
 dialog --backtitle "$BACKTITLE" \
        --title "Wait" \
        --infobox "\nCopying BOOT partition data...\n\nThis may take a while. Please wait." 7 60
 
-rsync -rtHL --no-owner --no-group --no-perms "$MNT_SRC_BOOT"/ "$MNT_TGT_BOOT"/ >> "$TEMP_LOG" 2>&1
+# Options are defined in RSYNC_BOOT_OPTS (top of the script), shared with the space check
+rsync "${RSYNC_BOOT_OPTS[@]}" "$MNT_SRC_BOOT"/ "$MNT_TGT_BOOT"/ >> "$TEMP_LOG" 2>&1
 CP_BOOT_EXIT=$?
 
 log_debug "cp exit code: $CP_BOOT_EXIT"
@@ -961,6 +1194,7 @@ ROOT_SRC_SIZE=$(du -sh "$MNT_SRC_ROOT" --exclude="$MNT_SRC_ROOT/dev" --exclude="
 log_debug "Source ROOT size (excluding virtual fs): $ROOT_SRC_SIZE"
 log_debug "Target ROOT free space: $(df -h $MNT_TGT_ROOT 2>/dev/null | tail -1)"
 log_debug "rsync exclude list: /dev, /proc, /sys, /tmp, /run, /mnt, /media, /lost+found"
+log_debug "rsync command: rsync ${RSYNC_ROOT_OPTS[*]} $MNT_SRC_ROOT/ $MNT_TGT_ROOT/"
 
 dialog --backtitle "$BACKTITLE" \
        --title "Wait" \
@@ -972,8 +1206,8 @@ dialog --backtitle "$BACKTITLE" \
 # Excludes virtual filesystems and temporary directories that should not
 # be copied to the target system.
 # ------------------------------------------------------------------------------
-rsync -aAXv --delete \
-      --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found"} \
+# Options are defined in RSYNC_ROOT_OPTS (top of the script), shared with the space check
+rsync "${RSYNC_ROOT_OPTS[@]}" \
       "$MNT_SRC_ROOT"/ \
       "$MNT_TGT_ROOT"/ >> "$TEMP_LOG" 2>&1
 RSYNC_EXIT=$?
