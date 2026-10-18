@@ -367,6 +367,83 @@ check_space_requirements() {
 }
 
 # ------------------------------------------------------------------------------
+# PRE-FLIGHT LAYOUT VALIDATION
+# Rejects an invalid partition layout BEFORE anything destructive happens.
+# fdisk exits 0 even when it rejects a value and re-prompts (an out-of-range first
+# sector makes it consume the following lines of the heredoc), so the values must
+# be validated here instead of being discovered after the wipe.
+#   - BOOT_SIZE_MB must be a positive integer
+#   - OFFSET_START (LINUX_START_SECTOR) must be an integer >= 2048
+#   - ENV_OFFSET must be an integer (profiles with U-Boot env injection)
+#   - the injected env image must end before the first partition starts
+# Returns 0 if valid, 1 otherwise (after showing the reason).
+# ------------------------------------------------------------------------------
+layout_check_fail() {
+    log_error "Pre-flight layout validation FAILED:$1"
+    dialog --backtitle "$BACKTITLE" \
+           --title "Error" \
+           --ok-label "OK" \
+           --msgbox "\nInvalid partition layout:\n$1\n\nNothing was modified.\nCheck the device profile (.conf) and the log at $TEMP_LOG." 15 70
+}
+
+validate_layout() {
+
+    local errors=""
+    local env_bytes
+
+    log_header "PRE-FLIGHT LAYOUT VALIDATION"
+
+    if ! [[ "$BOOT_SIZE_MB" =~ ^[1-9][0-9]*$ ]]; then
+        errors+="\n• BOOT_SIZE_MB must be a positive integer (got '$BOOT_SIZE_MB')."
+    fi
+
+    if ! [[ "$OFFSET_START" =~ ^[0-9]+$ ]]; then
+        errors+="\n• The partition start (LINUX_START_SECTOR) must be an integer number of sectors (got '$OFFSET_START')."
+    elif [ "$OFFSET_START" -lt 2048 ]; then
+        errors+="\n• The partition start ($OFFSET_START) is below the first usable sector (2048)."
+    fi
+
+    if [ "$ENV_INJECTION" = "true" ]; then
+
+        if ! [[ "$ENV_OFFSET" =~ ^[0-9]+$ ]]; then
+
+            errors+="\n• ENV_OFFSET must be an integer number of sectors (got '$ENV_OFFSET')."
+
+        elif [[ "$OFFSET_START" =~ ^[0-9]+$ ]]; then
+
+            if [[ "$ENV_FILE" == *.gz ]]; then
+                env_bytes=$(pigz -dc "$ENV_FILE" 2>>"$TEMP_LOG" | wc -c)
+            else
+                env_bytes=$(stat -c%s "$ENV_FILE" 2>>"$TEMP_LOG")
+            fi
+
+            if [[ "$env_bytes" =~ ^[0-9]+$ ]] && [ "$env_bytes" -gt 0 ]; then
+
+                log_debug "Env image: $env_bytes bytes at sector $ENV_OFFSET | first partition starts at sector $OFFSET_START"
+
+                if [ $(( ENV_OFFSET * 512 + env_bytes )) -gt $(( OFFSET_START * 512 )) ]; then
+                    errors+="\n• The U-Boot env image (sector $ENV_OFFSET, $env_bytes bytes) overlaps the first partition (starts at sector $OFFSET_START)."
+                fi
+
+            else
+                errors+="\n• Could not read the size of the env image ($ENV_FILE)."
+            fi
+
+        fi
+
+    fi
+
+    if [ -n "$errors" ]; then
+        layout_check_fail "$errors"
+        return 1
+    fi
+
+    log "Pre-flight layout validation passed."
+    return 0
+
+}
+
+# ------------------------------------------------------------------------------
 # KERNEL LOG LEVEL & TRAP HANDLER
 # Saves original kernel log level to restore on exit.
 # Suppresses kernel messages (dmesg -n 1) during installation to keep UI clean.
@@ -519,8 +596,22 @@ dialog --backtitle "$BACKTITLE" \
 ROOT_PART=$(findmnt / -o SOURCE -n)
 log_debug "findmnt returned: '$ROOT_PART'"
 
-ROOT_DISK=$(lsblk -no pkname $ROOT_PART)
+ROOT_DISK=$(lsblk -no pkname "$ROOT_PART" 2>/dev/null | head -n1)
 log_debug "lsblk pkname returned: '$ROOT_DISK'"
+
+# Without a known root disk the running system could be offered as an installation target
+if [ -z "$ROOT_DISK" ]; then
+
+    log_error "Could not determine the disk of the running root filesystem (findmnt returned: '$ROOT_PART')."
+
+    dialog --backtitle "$BACKTITLE" \
+        --title "Error" \
+        --ok-label "OK" \
+        --msgbox "\nCould not determine which disk holds the running system (root: '$ROOT_PART').\n\nThe installer cannot continue, to avoid erasing the running system.\n\nCheck the log at $TEMP_LOG for details." 13 65
+
+    exit 1
+
+fi
 
 log "Current System Root: $ROOT_PART (Disk: $ROOT_DISK)"
 log_state "Root Detection" ROOT_PART ROOT_DISK
@@ -554,7 +645,20 @@ for disk in $(lsblk -d -n -o NAME | grep "mmcblk"); do
     local_disk_size=$(lsblk -b -n -o SIZE "/dev/$disk" 2>/dev/null | head -n1)
     log_debug "  -> ACCEPTED: /dev/$disk (Size: ${local_disk_size:-unknown} bytes)"
 
-    MENU_OPTIONS+=("$INDEX" "/dev/$disk")
+    disk_info="/dev/$disk"
+
+    if [[ "$local_disk_size" =~ ^[0-9]+$ ]]; then
+        disk_info+="  $(numfmt --to=iec-i --suffix=B --round=nearest --format=%.1f "$local_disk_size")"
+    fi
+
+    # MMC = eMMC, SD = SD card: helps tell the internal eMMC from an SD card in the slot
+    disk_type=$(cat "/sys/block/$disk/device/type" 2>/dev/null)
+
+    if [ -n "$disk_type" ]; then
+        disk_info+="  [$disk_type]"
+    fi
+
+    MENU_OPTIONS+=("$INDEX" "$disk_info")
 
     AVAILABLE_DISKS+=("/dev/$disk")
 
@@ -791,6 +895,7 @@ fi
 # Recalculate partition layout after potential profile override
 BOOT_WIDTH_SECTORS=$((BOOT_SIZE_MB * 2048))
 P2_START=$((OFFSET_START + BOOT_WIDTH_SECTORS))
+BOOT_SIZE_STR="+${BOOT_SIZE_MB}M"
 
 log_header "FINAL CONFIGURATION STATE"
 log_state "Partition Layout" OFFSET_START BOOT_SIZE_MB BOOT_WIDTH_SECTORS P2_START BOOT_SIZE_STR
@@ -810,7 +915,8 @@ log_debug "Using partition prefix for root: '$PART_PREFIX_ROOT'"
 ACTUAL_BOOT="/dev/${ROOT_DISK}${PART_PREFIX_ROOT}1"
 ACTUAL_ROOT="/dev/${ROOT_DISK}${PART_PREFIX_ROOT}2"
 
-# Verify, before anything destructive happens, that the data fits on the target
+# Verify, before anything destructive happens, that the layout is valid and the data fits on the target
+validate_layout || exit 1
 check_space_requirements || exit 1
 
 dialog --colors \
@@ -839,22 +945,49 @@ log_debug "  Partitions: $(lsblk -n -o NAME "$TARGET_DISK" | tr '\n' ' ')"
 log_debug "  Partition table type: $(blkid -o value -s PTTYPE "$TARGET_DISK" 2>/dev/null || echo 'none/unknown')"
 
 log "Wiping entire disk $TARGET_DISK with zeros..."
-log_debug "Wipe command: dd if=/dev/zero bs=1M | pv | dd of=$TARGET_DISK bs=1M"
+log_debug "Wipe command: dd if=/dev/zero bs=1M count=$DISK_SIZE iflag=count_bytes | pv | dd of=$TARGET_DISK bs=1M iflag=fullblock oflag=direct conv=fsync"
 
 # ------------------------------------------------------------------------------
 # DISK WIPE
 # Writes zeros to the entire disk to ensure clean state.
 # Uses dd piped through pv for progress indication.
 # oflag=direct bypasses cache for reliable writes to eMMC.
+# conv=fsync flushes the device write cache at the end (a flush error shows up in the writer exit status).
+#
+# The reader is limited to DISK_SIZE bytes (iflag=count_bytes), so the pipeline ends on its
+# own and dd handles the last partial block. Without a limit the writer only stops when it
+# hits the end of the device (ENOSPC), and a successful wipe would look exactly like a failed one.
+# The exit status of each stage is saved to a file because the pipeline ends in dialog.
 # ------------------------------------------------------------------------------
+WIPE_STATUS_FILE=$(mktemp /tmp/armbian-wipe-status.XXXXXX)
+
 (
-    dd if=/dev/zero bs=1M status=none | \
+    dd if=/dev/zero bs=1M count="$DISK_SIZE" iflag=count_bytes status=none | \
     pv -n -s "$DISK_SIZE" | \
-    dd of="$TARGET_DISK" bs=1M iflag=fullblock oflag=direct 2>/dev/null
+    dd of="$TARGET_DISK" bs=1M iflag=fullblock oflag=direct conv=fsync status=none 2>>"$TEMP_LOG"
+    echo "${PIPESTATUS[*]}" > "$WIPE_STATUS_FILE"
 ) 2>&1 | dialog \
         --backtitle "$BACKTITLE" \
         --title "Wait" \
         --gauge "\nWiping entire eMMC ($TARGET_DISK)...\n\nThis may take a while. Please wait." 10 70 0
+
+read -r WIPE_EXIT_READER WIPE_EXIT_PV WIPE_EXIT_WRITER < "$WIPE_STATUS_FILE"
+rm -f "$WIPE_STATUS_FILE"
+
+log_debug "Wipe exit codes (zero reader | pv | writer): ${WIPE_EXIT_READER:-?} ${WIPE_EXIT_PV:-?} ${WIPE_EXIT_WRITER:-?}"
+
+if [ "$WIPE_EXIT_READER" != "0" ] || [ "$WIPE_EXIT_PV" != "0" ] || [ "$WIPE_EXIT_WRITER" != "0" ]; then
+
+    log_error "Disk wipe failed on $TARGET_DISK (reader: ${WIPE_EXIT_READER:-?}, pv: ${WIPE_EXIT_PV:-?}, writer: ${WIPE_EXIT_WRITER:-?})."
+
+    dialog --backtitle "$BACKTITLE" \
+        --title "Error" \
+        --ok-label "OK" \
+        --msgbox "\nFailed to wipe $TARGET_DISK.\n\nThe disk may be partially erased. Do not reboot from it.\n\nCheck the log at $TEMP_LOG for details." 12 60
+
+    exit 1
+
+fi
 
 log "Disk wipe completed."
 log_debug "Post-wipe verification:"
@@ -977,6 +1110,31 @@ if [ $PARTPROBE_EXIT -ne 0 ]; then
         --title "Error" \
         --ok-label "OK" \
         --msgbox "\nFailed to create partition table on $TARGET_DISK.\n\nCheck the log at $TEMP_LOG for details." 10 60
+
+    exit 1
+
+fi
+
+# ------------------------------------------------------------------------------
+# VERIFY THE PARTITION LAYOUT
+# fdisk exits 0 even when it rejected a value and re-prompted (e.g. an out-of-range first
+# sector), so confirm that the table on disk is the one that was requested.
+# ------------------------------------------------------------------------------
+FDISK_PARTS=$(LC_ALL=C fdisk -l "$TARGET_DISK" 2>>"$TEMP_LOG" | awk -v d="$TARGET_DISK" '$1 ~ ("^" d "p?[0-9]+$") { i = ($2 == "*") ? 3 : 2; print $i, $(i+2) }')
+LAYOUT_PARTS=$(echo "$FDISK_PARTS" | grep -c .)
+read -r LAYOUT_P1_START LAYOUT_P1_SIZE <<< "$(echo "$FDISK_PARTS" | sed -n '1p')"
+read -r LAYOUT_P2_START _ <<< "$(echo "$FDISK_PARTS" | sed -n '2p')"
+
+log_debug "Layout check: partitions=$LAYOUT_PARTS | p1 start=$LAYOUT_P1_START (expected $OFFSET_START) size=$LAYOUT_P1_SIZE (expected $BOOT_WIDTH_SECTORS) | p2 start=$LAYOUT_P2_START (expected $P2_START)"
+
+if [ "$LAYOUT_PARTS" -ne 2 ] || [ "$LAYOUT_P1_START" != "$OFFSET_START" ] || [ "$LAYOUT_P1_SIZE" != "$BOOT_WIDTH_SECTORS" ] || [ "$LAYOUT_P2_START" != "$P2_START" ]; then
+
+    log_error "Partition layout on $TARGET_DISK does not match the requested one."
+
+    dialog --backtitle "$BACKTITLE" \
+        --title "Error" \
+        --ok-label "OK" \
+        --msgbox "\nThe partition table created on $TARGET_DISK does not match the requested layout.\n\nExpected start/size: $OFFSET_START / $BOOT_WIDTH_SECTORS (BOOT) and $P2_START (ROOT).\nFound: $LAYOUT_P1_START / $LAYOUT_P1_SIZE and $LAYOUT_P2_START.\n\nCheck the log at $TEMP_LOG for details." 15 70
 
     exit 1
 
@@ -1214,7 +1372,13 @@ RSYNC_EXIT=$?
 
 log_debug "rsync exit code: $RSYNC_EXIT"
 
-if [ $RSYNC_EXIT -ne 0 ]; then
+# Exit 24 = some source files vanished during the copy. Expected here, because the source
+# is the running system (logs, caches). Everything else was transferred, so it is not a failure.
+if [ $RSYNC_EXIT -eq 24 ]; then
+    log_warn "rsync exit code 24: some source files vanished during the copy (live system). Not an error, continuing."
+fi
+
+if [ $RSYNC_EXIT -ne 0 ] && [ $RSYNC_EXIT -ne 24 ]; then
     
     log_error "Failed to copy ROOT partition data. rsync exit code: $RSYNC_EXIT"
     log_debug "rsync exit codes: 0=success, 23=partial transfer (some files could not be transferred)"
@@ -1352,7 +1516,7 @@ else
 
         relative_path="${filepath#$DTB_BASE_DIR/}"
         
-        DTB_OPTIONS+=("$filename" "$relative_path") 
+        DTB_OPTIONS+=("$relative_path" "$filename")
     
     done < <(find "$DTB_SEARCH_DIR" -maxdepth 1 -name "*.dtb" | sort)    
 
@@ -1362,7 +1526,7 @@ else
 
         dialog --msgbox "No .dtb files found in $DTB_SEARCH_DIR.\nCannot configure bootloader automatically." 10 50
 
-        SELECTED_DTB_PATH=""
+        SELECTED_DTB_REL=""
 
     else
 
@@ -1373,6 +1537,7 @@ else
         SELECTED_DTB_REL=$(dialog --clear \
             --backtitle "$BACKTITLE" \
             --title "Select Hardware Model (DTB)" \
+            --no-tags \
             --menu "\nChoose the DTB file that matches your TV Box:\n" \
             20 75 10 \
             "${DTB_OPTIONS[@]}" \
