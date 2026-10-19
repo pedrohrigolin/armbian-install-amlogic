@@ -26,11 +26,41 @@ fi
 #            with util-linux on older Ubuntu — checked by binary, not by package)
 #   - parted: Provides partprobe to notify kernel of partition changes
 #   - bsdextrautils (Debian 11+) / bsdmainutils (Ubuntu/older): Provides hexdump
-#   - pigz: Parallel gzip compression
+#   - pigz | gzip: Decompress the gzip-compressed U-Boot environment (ENV_FILE).
+#                  At least one of them must be installed and working. They are
+#                  NOT in DEPENDENCIES: they are handled separately below (see
+#                  GZ_CANDIDATES), so a missing pigz never aborts the install.
+#                  Priority: pigz first (parallel, faster), gzip as fallback.
+#                  The tool in use is stored in $GZ.
 #   - rsync: Efficient file synchronization
 #   - udev: Provides udevadm
 # ------------------------------------------------------------------------------
-DEPENDENCIES=(pv ncurses-bin dialog dosfstools e2fsprogs util-linux parted pigz rsync udev)
+DEPENDENCIES=(pv ncurses-bin dialog dosfstools e2fsprogs util-linux parted rsync udev)
+
+# Compression tool candidates for ENV_FILE (*.gz), in priority order.
+# The first one that is installed AND works is used (see selection below).
+GZ_CANDIDATES=(pigz gzip)    # preference order
+
+# Decompression tool chosen for ENV_FILE: "pigz" or "gzip".
+# Filled by the loop below with the first candidate that is installed and passes
+# a compress/decompress round trip. Used by the ENV_FILE integrity check and by
+# the on-the-fly decompression during injection, and recorded in the session
+# log. Only empty until the loop runs: the script exits if no candidate works.
+GZ=""
+
+# apt options for the dependency installs (mandatory packages and the
+# compression tools). Without a timeout, a box that has a link but no working internet
+# (router without uplink, captive Wi-Fi, firewall) can hang for minutes before apt
+# gives up. Timeout=30 abandons an unresponsive server after 30s (http and
+# https); Retries=1 allows a single retry before moving on. Conservative on
+# purpose, so slow links are not mistaken for "offline".
+APT_OPTS=(-o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=1)
+
+# Whether `apt-get update` already ran in this session (0 = no, 1 = yes).
+# Lets the package lists be refreshed at most once: it is set to 1 right after
+# the update in the mandatory install below, and checked again before the
+# compression tool installs so they don't repeat it.
+APT_UPDATED=0
 
 # fdisk: standalone package on Debian 11+; already bundled in util-linux on older Ubuntu.
 if ! command -v fdisk &>/dev/null; then
@@ -66,10 +96,13 @@ if [ ${#MISSING_PKGS[@]} -ne 0 ]; then
 
     echo "Installing missing dependencies: ${MISSING_PKGS[*]}"
 
-    apt-get update
+    if [ "${APT_UPDATED:-0}" -eq 0 ]; then
+        apt-get -q "${APT_OPTS[@]}" update
+        APT_UPDATED=1
+    fi
 
     # expand array unquoted so each element is a separate argument
-    apt-get install -y "${MISSING_PKGS[@]}"
+    apt-get -q "${APT_OPTS[@]}" install -y "${MISSING_PKGS[@]}"
 
     if [ $? -ne 0 ]; then
 
@@ -82,6 +115,39 @@ if [ ${#MISSING_PKGS[@]} -ne 0 ]; then
     fi
 
 fi
+
+for pkg in "${GZ_CANDIDATES[@]}"; do
+
+    command -v "$pkg" &>/dev/null && continue
+
+    echo "Compression tool missing: $pkg (trying to install)"
+
+    if [ "${APT_UPDATED:-0}" -eq 0 ]; then
+        apt-get -q "${APT_OPTS[@]}" update
+        APT_UPDATED=1
+    fi
+
+    apt-get -q "${APT_OPTS[@]}" install -y "$pkg" || echo "Could not install $pkg."
+
+done
+
+for t in "${GZ_CANDIDATES[@]}"; do
+
+    if command -v "$t" &>/dev/null && [ "$(echo ok | "$t" -c | "$t" -dc 2>/dev/null)" = "ok" ]; then
+        GZ="$t"; break
+    fi
+
+done
+
+if [ -z "$GZ" ]; then
+
+    echo "CRITICAL ERROR: neither pigz nor gzip is installed and working."
+    echo "Please check your internet connection."
+    exit 1
+
+fi
+
+echo "Using $GZ for ENV_FILE decompression."
 
 # ------------------------------------------------------------------------------
 # SINGLE INSTANCE LOCK
@@ -152,7 +218,7 @@ cleanup_mounts() {
     umount -l "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null    
 
     if [ -d "$WORK_DIR" ]; then
-        rmdir "$WORK_DIR" 2>/dev/null || rm -rf "$WORK_DIR" 2>/dev/null
+        rmdir "$WORK_DIR" 2>/dev/null || rm -rf --one-file-system "$WORK_DIR" 2>/dev/null
     fi
 
 }
@@ -194,16 +260,26 @@ fmt_bytes() {
 # Usage: rsync_dry_run_stats <src_dir> <rsync options...>
 rsync_dry_run_stats() {
     local src="$1"
+    local rc
     shift
     LC_ALL=C rsync "$@" --dry-run --stats "$src"/ "$CHECK_DST_DIR"/ 2>>"$TEMP_LOG" \
         | grep -E '^(Number of files|Total file size)'
+    # Return rsync's own exit status (the pipeline would return grep's).
+    # 24 = files vanished while scanning the running system: not an error.
+    rc=${PIPESTATUS[0]}
+    [ "$rc" -eq 24 ] && rc=0
+    return "$rc"
 }
 
+# Unmounts the space-check mounts and removes its temporary directories.
+# Returns 0 even when a mount or directory is already absent.
 space_check_cleanup() {
     umount "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" 2>/dev/null
     rmdir "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$CHECK_DST_DIR" "$CHECK_DIR" 2>/dev/null
 }
 
+# Logs a pre-flight space-check failure and displays its reason to the user.
+# Arguments: $1 - human-readable failure details.
 space_check_fail() {
     log_error "Pre-flight space check FAILED:$1"
     dialog --backtitle "$BACKTITLE" \
@@ -212,6 +288,9 @@ space_check_fail() {
            --msgbox "\nThe space check failed for $TARGET_DISK:\n$1\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." 18 70
 }
 
+# Verifies that BOOT and ROOT data fit the target partition layout before any
+# destructive operation. Mounts source partitions temporarily for rsync dry-runs.
+# Returns 0 when all requirements fit, or 1 after reporting the failure.
 check_space_requirements() {
 
     # Tunables
@@ -223,8 +302,8 @@ check_space_requirements() {
 
     local errors=""
     local disk_bytes root_cap
-    local boot_stats boot_used boot_avail
-    local src_root_bytes root_stats root_used root_files root_reg root_dirs root_waste root_need root_avail
+    local boot_stats boot_rc boot_used boot_avail
+    local src_root_bytes root_stats root_rc root_used root_files root_reg root_dirs root_waste root_need root_avail
 
     # Shown right away: the first calculation (BOOT included) starts below.
     dialog --backtitle "$BACKTITLE" \
@@ -273,6 +352,13 @@ check_space_requirements() {
         log_debug "BOOT dry-run: rsync ${RSYNC_BOOT_OPTS[*]} --dry-run --stats $MNT_CHECK_BOOT/ $CHECK_DST_DIR/"
     
         boot_stats=$(rsync_dry_run_stats "$MNT_CHECK_BOOT" "${RSYNC_BOOT_OPTS[@]}")
+
+        boot_rc=$?
+  
+        if [ "$boot_rc" -ne 0 ]; then
+            log_error "BOOT dry-run failed (rsync exit code $boot_rc)."
+            boot_stats=""
+        fi
     
         log_debug "BOOT dry-run summary: $(echo "$boot_stats" | tr '\n' ' ')"
     
@@ -316,6 +402,12 @@ check_space_requirements() {
             log_debug "ROOT dry-run: rsync ${RSYNC_ROOT_OPTS[*]} --dry-run --stats $MNT_CHECK_ROOT/ $CHECK_DST_DIR/"
 
             root_stats=$(rsync_dry_run_stats "$MNT_CHECK_ROOT" "${RSYNC_ROOT_OPTS[@]}")
+
+            root_rc=$?
+            if [ "$root_rc" -ne 0 ]; then
+                log_error "ROOT dry-run failed (rsync exit code $root_rc)."
+                root_stats=""
+            fi            
 
             log_debug "ROOT dry-run summary: $(echo "$root_stats" | tr '\n' ' ')"
 
@@ -386,6 +478,9 @@ layout_check_fail() {
            --msgbox "\nInvalid partition layout:\n$1\n\nNothing was modified.\nCheck the device profile (.conf) and the log at $TEMP_LOG." 15 70
 }
 
+# Validates partition offsets, BOOT size, and optional U-Boot env-image bounds
+# before the target disk can be wiped.
+# Returns 0 for a safe layout, or 1 after displaying the validation errors.
 validate_layout() {
 
     local errors=""
@@ -412,7 +507,14 @@ validate_layout() {
         elif [[ "$OFFSET_START" =~ ^[0-9]+$ ]]; then
 
             if [[ "$ENV_FILE" == *.gz ]]; then
-                env_bytes=$(pigz -dc "$ENV_FILE" 2>>"$TEMP_LOG" | wc -c)
+
+                if "$GZ" -t "$ENV_FILE" >> "$TEMP_LOG" 2>&1; then
+                    env_bytes=$("$GZ" -dc "$ENV_FILE" 2>>"$TEMP_LOG" | wc -c)
+                else
+                    errors+="\n• ENV_FILE failed the gzip integrity check ($ENV_FILE)."
+                    env_bytes=""
+                fi
+
             else
                 env_bytes=$(stat -c%s "$ENV_FILE" 2>>"$TEMP_LOG")
             fi
@@ -453,7 +555,26 @@ ORIGINAL_LOG_LEVEL=$(awk '{print $1}' /proc/sys/kernel/printk)
 
 if [ -z "$ORIGINAL_LOG_LEVEL" ]; then ORIGINAL_LOG_LEVEL=7; fi
 
-trap 'tput cnorm; cleanup_mounts; dmesg -n "$ORIGINAL_LOG_LEVEL"; clear; echo "Installation finished or interrupted."; exit' INT TERM EXIT
+# Set by the "Exit to Shell" path: it is printed AFTER the screen is cleared, otherwise it would be erased
+EXIT_NOTE=""
+
+# Restores the terminal and kernel log level, cleans up mounts, and exits with
+# the status that triggered the EXIT, INT, or TERM trap.
+on_exit() {
+    local rc=$?
+    trap - INT TERM EXIT
+    tput cnorm
+    cleanup_mounts
+    dmesg -n "$ORIGINAL_LOG_LEVEL"
+    clear
+    echo "Installation finished or interrupted."
+    [ -n "$EXIT_NOTE" ] && echo "$EXIT_NOTE"
+    exit "$rc"
+}
+
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 dmesg -n 1
 
@@ -542,12 +663,13 @@ log_debug "Total Memory: $(free -h | awk '/^Mem:/ {print $2}')"
 log_debug "Available Memory: $(free -h | awk '/^Mem:/ {print $7}')"
 log_debug "CPU Info: $(grep -m1 'model name' /proc/cpuinfo | cut -d':' -f2 | xargs)"
 log_debug "Architecture: $(uname -m)"
+log "Decompression tool: $GZ ($("$GZ" -V 2>&1 | head -n1))"
 log "Mounted Disks (Before):"
 lsblk -o NAME,SIZE,TYPE,MOUNTPOINT >> "$TEMP_LOG"
 log_debug "Block devices with details:"
 lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT >> "$TEMP_LOG" 2>/dev/null
 
-log_state "Session Variables" INSTALL_SESSION_ID WORK_DIR MNT_SRC_BOOT MNT_SRC_ROOT MNT_TGT_BOOT MNT_TGT_ROOT
+log_state "Session Variables" INSTALL_SESSION_ID GZ WORK_DIR MNT_SRC_BOOT MNT_SRC_ROOT MNT_TGT_BOOT MNT_TGT_ROOT
 
 BACKTITLE="ARMBIAN INSTALLER FOR TV BOX AMLogic - UNOFFICIAL - by Pedro Rigolin"
 
@@ -559,9 +681,11 @@ BASE_CONFIG_DIR="/etc/armbian-install-amlogic"
 
 PROFILES_DIR="${BASE_CONFIG_DIR}/profiles"
 
-# Default partition start offset (sector 262144 = 128MB)
-# This preserves the factory bootloader area on AMLogic devices.
-OFFSET_START="262144"
+# Default partition start offset: 136 MiB = 278528 sectors (512 B)
+# Reserved gap before BOOT: 132 MiB for the factory layout + 4 MiB margin.
+# Reserved region before partition 1 (sectors 0 to OFFSET_START). The disk wipe zeroes it like the
+# rest of the disk: only a device profile (ENV_FILE) restores it, a generic installation leaves it zeroed.
+OFFSET_START="278528"
 
 # U-Boot environment injection flag (enabled by device profiles)
 ENV_INJECTION="false"
@@ -814,6 +938,7 @@ else
     log_debug "--- End profile content ---"
 
     # Load profile configuration into current shell environment
+    # shellcheck source=/dev/null
     source "$SELECTED_CONF"
     log_debug "Profile sourced successfully"
     
@@ -846,7 +971,7 @@ else
                 ENV_FILE="${ENV_FILE}.gz"
 
                 log "Validating gzip integrity of ENV_FILE: $ENV_FILE"
-                if ! pigz -t "$ENV_FILE" >> "$TEMP_LOG" 2>&1; then
+                if ! "$GZ" -t "$ENV_FILE" >> "$TEMP_LOG" 2>&1; then
                     log_error "ENV_FILE '${ENV_FILE}' failed gzip integrity check"
                     exit 1
                 fi
@@ -1021,10 +1146,10 @@ if [ "$ENV_INJECTION" == "true" ]; then
     # Write environment binary to specific sector offset
     if [[ "$ENV_FILE" == *.gz ]]; then
 
-        log_debug "ENV_FILE is gzip compressed, decompressing on-the-fly via pigz"
-        log_debug "pigz command: pigz -dc $ENV_FILE | dd of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc"
+        log_debug "ENV_FILE is gzip compressed, decompressing on-the-fly via $GZ"
+        log_debug "$GZ command: $GZ -dc $ENV_FILE | dd of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc"
 
-        pigz -dc "$ENV_FILE" | dd of="$TARGET_DISK" bs=512 seek="$ENV_OFFSET" conv=notrunc >> "$TEMP_LOG" 2>&1
+        "$GZ" -dc "$ENV_FILE" | dd of="$TARGET_DISK" bs=512 seek="$ENV_OFFSET" conv=notrunc >> "$TEMP_LOG" 2>&1
         DD_EXIT_CODE=${PIPESTATUS[1]}
 
     else
@@ -1698,8 +1823,6 @@ else
 
     log "Installation complete. Exiting to shell."
 
-    echo "Exiting to shell."
-
-    echo "Remember to reboot or poweroff manually before removing the media."
+    EXIT_NOTE=$'Exiting to shell.\nRemember to reboot or poweroff manually before removing the media.'
 
 fi
