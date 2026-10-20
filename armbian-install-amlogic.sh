@@ -629,6 +629,7 @@ ensure_target_unmounted() {
     # times then needs N passes. The cap is a safety net against something that remounts as
     # fast as it is unmounted (e.g. an automounter), not a limit on the number of mounts.
     for ((pass = 1; pass <= 100; pass++)); do
+
         entries=$(list_target_mounts)
 
         if [ -z "$entries" ]; then
@@ -666,31 +667,39 @@ ensure_target_unmounted() {
                    --yes-label "Unmount" \
                    --no-label "Exit" \
                    --yesno "\nThese are mounted or in use on $TARGET_DISK:\n$list\n\nThe disk cannot be repartitioned while it is in use.\nUnmount them now?" 0 0
+            
             if [ $? -ne 0 ]; then
                 log "Installation cancelled by user: target disk in use."
                 exit 0
             fi
+
         fi
 
         for line in "${lines[@]}"; do
+
             IFS=$'\t' read -r _ dev mp <<< "$line"
 
             what="unmount $mp"
             [ "$mp" = "[SWAP]" ] && what="disable swap on $dev"
 
             while true; do
+
                 log "Trying to $what"
                 release_target_device "$dev" "$mp" && break
 
                 log_warn "Failed to $what: $RELEASE_ERR"
 
                 if [ "$mp" = "[SWAP]" ]; then
+
                     holders_text="\n\nFree up memory or stop programs, then choose Retry."
+
                 else
+
                     holders=$(list_mount_holders "$mp" | head -n 10)
                     [ -n "$holders" ] || holders="(none identified)"
                     log_warn "Processes using $mp:\n$holders"
                     holders_text="\n\nProcesses using it:\n$holders\n\nClose them (from another terminal or the desktop), then choose Retry."
+
                 fi
 
                 dialog --backtitle "$BACKTITLE" \
@@ -698,12 +707,16 @@ ensure_target_unmounted() {
                        --yes-label "Retry" \
                        --no-label "Exit" \
                        --yesno "\nFailed to $what:\n$RELEASE_ERR$holders_text" 0 0
+
                 if [ $? -ne 0 ]; then
                     log "Installation cancelled by user: could not release $dev."
                     exit 0
                 fi
+
             done
+    
         done
+    
     done
 
     if [ -z "$(list_target_mounts)" ]; then
@@ -712,11 +725,44 @@ ensure_target_unmounted() {
     fi
 
     log_error "Could not free $TARGET_DISK from active mounts."
+    
     dialog --backtitle "$BACKTITLE" \
            --title "Error" \
            --ok-label "OK" \
            --msgbox "\nCould not free $TARGET_DISK from active mounts.\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." 10 60
+    
     return 1
+
+}
+
+# Tells whether the DTB of the running system declares a GXBB (S905) or GXL (S905X/W/L/D) SoC,
+# the families that need the fake u-boot header (soc_fixup=gxl-).
+# Reads the "compatible" list (NUL-separated entries). An entry counts only when, once an
+# optional "amlogic," vendor prefix is removed, it is EXACTLY gxbb, gxl, meson-gxbb or meson-gxl
+# (case and spaces ignored: vendor DTs write "amlogic, Gxl"). Matching the whole entry avoids the
+# false positives of a substring search (letters inside another word, or a board of another
+# vendor that merely contains them).
+# Arguments: $1 - compatible file (/proc/device-tree/compatible on a running system).
+# Returns 0 when detected, 1 otherwise (also when the file does not exist).
+is_gxl_family() {
+
+    local dt_file="$1" entry
+
+    [ -r "$dt_file" ] || return 1
+
+    while IFS= read -r -d '' entry || [ -n "$entry" ]; do
+
+        entry=${entry,,}
+        entry=${entry// /}
+
+        case "${entry#amlogic,}" in
+            gxbb|gxl|meson-gxbb|meson-gxl) return 0 ;;
+        esac
+
+    done < "$dt_file"
+
+    return 1
+
 }
 
 # ------------------------------------------------------------------------------
@@ -1885,11 +1931,13 @@ else
     log_debug "Template will include: extraargs, bootlogo, verbosity, usbstoragequirks, console, fdtfile"
 
     # Default kernel parameters for AMLogic devices:
-    # - earlycon: Early console for boot debugging
+    # - earlycon: Early console for boot debugging. No driver or address on purpose: the kernel
+    #   takes the UART from stdout-path in the DTB, so it works on any SoC (naming the driver and
+    #   address starts the log earlier on some boxes, but is SoC specific)
     # - rootflags=data=writeback: Improves eMMC write performance
     # - fsck.fix/repair: Auto-fix filesystem errors on boot
     # - pd_ignore_unused/clk_ignore_unused: Prevents power domain issues
-    echo "extraargs=earlycon=meson,0xfe07a000 console=ttyS0,921600n8 rootflags=data=writeback rw no_console_suspend consoleblank=0 fsck.fix=yes fsck.repair=yes net.ifnames=0 watchdog.stop_on_reboot=0 pd_ignore_unused clk_ignore_unused rootdelay=5" > "$ARMBIANENV_FILE"
+    echo "extraargs=earlycon console=ttyS0,921600n8 rootflags=data=writeback rw no_console_suspend consoleblank=0 fsck.fix=yes fsck.repair=yes net.ifnames=0 watchdog.stop_on_reboot=0 pd_ignore_unused clk_ignore_unused rootdelay=5" > "$ARMBIANENV_FILE"
     echo "bootlogo=false" >> "$ARMBIANENV_FILE"
     echo "verbosity=7" >> "$ARMBIANENV_FILE"
     echo "usbstoragequirks=0x2537:0x1066:u,0x2537:0x1068:u" >> "$ARMBIANENV_FILE"
@@ -1899,7 +1947,21 @@ else
     echo "$FDT_LINE" >> "$ARMBIANENV_FILE"
     echo "" >> "$ARMBIANENV_FILE"
     echo "# Enable ONLY for gxbb (S905) / gxl (S905X/L/W) to create fake u-boot header" >> "$ARMBIANENV_FILE"
-    echo "#soc_fixup=gxl-" >> "$ARMBIANENV_FILE"
+    
+    # (enabled automatically when the DTB of the running system declares one of them)
+    if is_gxl_family /proc/device-tree/compatible; then
+
+        log "GXBB/GXL SoC found in the DTB of the running system: enabling soc_fixup=gxl-"
+        echo "soc_fixup=gxl-" >> "$ARMBIANENV_FILE"
+
+        [ -f "$MNT_TGT_BOOT/gxl-fixup.scr" ] || log_warn "soc_fixup is enabled but gxl-fixup.scr is not on the BOOT partition"
+
+    else
+
+        log_debug "No GXBB/GXL SoC found in the DTB of the running system: soc_fixup stays disabled"
+        echo "#soc_fixup=gxl-" >> "$ARMBIANENV_FILE"
+        
+    fi
 
 fi
 
@@ -1949,6 +2011,128 @@ log "--- CONTENT VERIFICATION: fstab ---"
 cat "$FSTAB_FILE" >> "$TEMP_LOG"
 log "-----------------------------------"
 
+# ------------------------------------------------------------------------------
+# MACHINE ID RESET
+# Boxes installed from the same pendrive would all inherit its machine ID, and a repeated ID
+# means a repeated identity (for example, the DHCP client ID is derived from it).
+# - /etc/machine-id is left as an empty file, the documented state for an image used on many
+#   machines: systemd generates a new ID on the next boot and saves it.
+# - /var/lib/dbus/machine-id is the D-Bus copy of the same ID. When /etc/machine-id is empty,
+#   systemd tries that file FIRST, so a regular file there would bring the old ID back. It
+#   becomes a symlink to /etc/machine-id (absolute: it is resolved inside the target at boot).
+# Both files are replaced (rm + create) instead of being written in place: if the target holds
+# a symlink at one of these paths, writing through it would follow the link on the HOST system.
+# ------------------------------------------------------------------------------
+log "Resetting the machine ID of the target..."
+
+MACHINE_ID_FILE="$MNT_TGT_ROOT/etc/machine-id"
+DBUS_MACHINE_ID_FILE="$MNT_TGT_ROOT/var/lib/dbus/machine-id"
+log_var MACHINE_ID_FILE
+log_var DBUS_MACHINE_ID_FILE
+
+log_debug "machine-id before the reset: $(cat "$MACHINE_ID_FILE" 2>/dev/null || echo '(none)')"
+log_debug "dbus machine-id before the reset: $(ls -l "$DBUS_MACHINE_ID_FILE" 2>/dev/null || echo '(none)')"
+
+MACHINE_ID_RESET_STATUS="ok"
+
+if rm -f "$MACHINE_ID_FILE" && : > "$MACHINE_ID_FILE" && chmod 0444 "$MACHINE_ID_FILE"; then
+    log "/etc/machine-id emptied: systemd will generate a new ID on the next boot."
+else
+    log_warn "Could not empty /etc/machine-id: the target may keep the machine ID of the source."
+    MACHINE_ID_RESET_STATUS="failed"
+fi
+
+# Without this file (D-Bus not installed, or an image that never created it) there is nothing to fix
+if [ -e "$DBUS_MACHINE_ID_FILE" ] || [ -L "$DBUS_MACHINE_ID_FILE" ]; then
+
+    if rm -f "$DBUS_MACHINE_ID_FILE" && ln -s /etc/machine-id "$DBUS_MACHINE_ID_FILE"; then
+        log "/var/lib/dbus/machine-id now points to /etc/machine-id."
+    else
+        log_warn "Could not replace /var/lib/dbus/machine-id: systemd may bring the old machine ID back."
+        MACHINE_ID_RESET_STATUS="failed"
+    fi
+
+else
+    log_debug "No /var/lib/dbus/machine-id in the target: nothing to replace."
+fi
+
+# ------------------------------------------------------------------------------
+# SSH HOST KEYS RESET
+# The host keys identify the machine to SSH clients, so boxes installed from the same pendrive
+# must not share them. ssh-keygen -A creates only the keys that are MISSING, so the old ones
+# are moved out of the target first. They are put back if the generation fails, because a
+# target without host keys would not accept SSH connections at all.
+# User keys (authorized_keys, id_*) are not touched: they belong to the users, not to the machine.
+# ------------------------------------------------------------------------------
+SSH_KEYS_BACKUP="$WORK_DIR/ssh_old"
+SSH_RESET_STATUS="skipped"
+
+if [ -x "$MNT_TGT_ROOT/usr/sbin/sshd" ]; then
+
+    if command -v ssh-keygen &>/dev/null; then
+
+        log "Regenerating SSH host keys for the target..."
+        mkdir -p "$SSH_KEYS_BACKUP"
+
+        # Back up the old keys (having none is not an error)
+        BACKUP_OK=1
+
+        if compgen -G "$MNT_TGT_ROOT/etc/ssh/ssh_host_*" > /dev/null; then
+            mv "$MNT_TGT_ROOT"/etc/ssh/ssh_host_* "$SSH_KEYS_BACKUP/" >> "$TEMP_LOG" 2>&1 || BACKUP_OK=0
+        fi
+
+        if [ "$BACKUP_OK" -eq 0 ]; then
+
+            log_warn "Backup of the original SSH host keys failed; leaving them untouched."
+            SSH_RESET_STATUS="kept"
+
+            # Give back whatever was moved before the failure
+            if compgen -G "$SSH_KEYS_BACKUP/ssh_host_*" > /dev/null; then
+                mv "$SSH_KEYS_BACKUP"/ssh_host_* "$MNT_TGT_ROOT/etc/ssh/" >> "$TEMP_LOG" 2>&1 \
+                    || log_warn "Could not move all keys back; copies stay in $SSH_KEYS_BACKUP until the installer exits"
+            fi
+
+        elif ssh-keygen -A -f "$MNT_TGT_ROOT" >> "$TEMP_LOG" 2>&1 \
+             && compgen -G "$MNT_TGT_ROOT/etc/ssh/ssh_host_*_key" > /dev/null; then
+
+            log "SSH host keys regenerated."
+            SSH_RESET_STATUS="regenerated"
+            rm -rf "$SSH_KEYS_BACKUP"
+
+            for KEY_PUB in "$MNT_TGT_ROOT"/etc/ssh/ssh_host_*_key.pub; do
+                log_debug "  $(ssh-keygen -l -f "$KEY_PUB" 2>/dev/null)"
+            done
+
+        else
+
+            log_warn "SSH host key generation failed; restoring the original keys."
+            SSH_RESET_STATUS="kept"
+            rm -f "$MNT_TGT_ROOT"/etc/ssh/ssh_host_*
+
+            # Only drop the backup when the restore worked (or when there was nothing to restore)
+            if ! compgen -G "$SSH_KEYS_BACKUP/ssh_host_*" > /dev/null \
+               || mv "$SSH_KEYS_BACKUP"/ssh_host_* "$MNT_TGT_ROOT/etc/ssh/" >> "$TEMP_LOG" 2>&1; then
+                rmdir "$SSH_KEYS_BACKUP"
+            else
+                log_warn "Restore failed; the original keys stay in $SSH_KEYS_BACKUP until the installer exits"
+            fi
+
+        fi
+
+    else
+        log_warn "sshd is installed in the target but ssh-keygen was not found: the SSH host keys of the source were kept."
+        SSH_RESET_STATUS="kept"
+    fi
+
+else
+    log_debug "sshd not found in the target: skipping the SSH host keys reset."
+fi
+
+# "kept" only holds if the target really has host keys (a failed restore, or a target that never had any, leaves none)
+if [ "$SSH_RESET_STATUS" = "kept" ] && ! compgen -G "$MNT_TGT_ROOT/etc/ssh/ssh_host_*_key" > /dev/null; then
+    SSH_RESET_STATUS="failed"
+fi
+
 log_header "PHASE 5: FINALIZATION"
 
 dialog --backtitle "$BACKTITLE" \
@@ -1981,15 +2165,58 @@ log "Target BOOT: $TARGET_BOOT (UUID: $NEW_UUID_BOOT)"
 log "Target ROOT: $TARGET_ROOT (UUID: $NEW_UUID_ROOT)"
 log "Partition Offset: $OFFSET_START sectors"
 log "Environment Injection: $ENV_INJECTION"
+log "SSH Host Keys: $SSH_RESET_STATUS"
+log "Machine ID Reset: $MACHINE_ID_RESET_STATUS"
 log_debug "Installation end time: $(date '+%Y-%m-%d %H:%M:%S')"
 log_debug "Log file location: $TEMP_LOG"
+
+# ------------------------------------------------------------------------------
+# IDENTITY NOTICE
+# What the user must know about the SSH host keys and the machine ID, in two formats:
+# DIALOG_NOTICE (dialog markup, shown in the final dialog) and PLAIN_NOTICE (printed after
+# the exit to the shell, where the commands can be copied).
+# ------------------------------------------------------------------------------
+DIALOG_NOTICE=""
+PLAIN_NOTICE=""
+
+case "$SSH_RESET_STATUS" in
+
+    regenerated)
+        DIALOG_NOTICE+="\n\ZbSSH host keys regenerated.\Zn SSH clients that knew an older install of this box will warn that the host key changed. On each client, run:\n  ssh-keygen -R <address>\n"
+        PLAIN_NOTICE+=$'SSH host keys regenerated. SSH clients that knew an older install of this box\nwill warn that the host key changed. On each client, run:\n  ssh-keygen -R <address>\n\n'
+        ;;
+
+    kept)
+        DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the SSH host keys were NOT regenerated: every box installed from this media shares them. After the first boot, on the box, as root:\n  rm /etc/ssh/ssh_host_* && ssh-keygen -A && systemctl restart ssh\n"
+        PLAIN_NOTICE+=$'WARNING: the SSH host keys were NOT regenerated: every box installed from this\nmedia shares them. After the first boot, on the box, as root:\n  rm /etc/ssh/ssh_host_* && ssh-keygen -A && systemctl restart ssh\n\n'
+        ;;
+
+    failed)
+        DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the SSH host keys could not be set up and the box may have NONE: SSH will not start. After the first boot, on the box, as root:\n  ssh-keygen -A && systemctl restart ssh\n"
+        PLAIN_NOTICE+=$'WARNING: the SSH host keys could not be set up and the box may have NONE: SSH\nwill not start. After the first boot, on the box, as root:\n  ssh-keygen -A && systemctl restart ssh\n\n'
+        ;;
+
+esac
+
+if [ "$MACHINE_ID_RESET_STATUS" = "ok" ]; then
+
+    DIALOG_NOTICE+="\nThe machine ID is new (generated at the first boot): the DHCP lease, and so the IP address, may change.\n"
+    PLAIN_NOTICE+=$'The machine ID is new (generated at the first boot): the DHCP lease, and so the IP\naddress, may change.\n\n'
+
+else
+
+    DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the machine ID was NOT reset: the box keeps the ID of the source. After the first boot, on the box, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n"
+    PLAIN_NOTICE+=$'WARNING: the machine ID was NOT reset: the box keeps the ID of the source.\nAfter the first boot, on the box, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n\n'
+
+fi
 
 dialog --colors \
        --backtitle "$BACKTITLE" \
        --title "Installation Complete" \
        --yes-label "Power Off" \
        --no-label "Exit to Shell" \
-       --yesno "\n\Z2\ZbARMBIAN INSTALLATION COMPLETED SUCCESSFULLY!\Zn\n\nThe system has been installed to the internal eMMC.\nYou can now remove the USB Drive / SD Card.\n\nWould you like to power off the device now?" 15 60
+       --yesno "\n\Z2\ZbARMBIAN INSTALLATION COMPLETED SUCCESSFULLY!\Zn\n\nThe system has been installed to the internal eMMC.\nYou can now remove the USB Drive / SD Card.\n$DIALOG_NOTICE\nWould you like to power off the device now?" \
+       22 75
 
 EXIT_CODE=$?
 log_debug "Final dialog exit code: $EXIT_CODE"
@@ -2017,5 +2244,7 @@ else
     log "Installation complete. Exiting to shell."
 
     EXIT_NOTE=$'Exiting to shell.\nRemember to reboot or poweroff manually before removing the media.'
+
+    [ -n "$PLAIN_NOTICE" ] && EXIT_NOTE+=$'\n\n'"${PLAIN_NOTICE%$'\n\n'}"
 
 fi
