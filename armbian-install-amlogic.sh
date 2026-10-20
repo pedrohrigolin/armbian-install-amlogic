@@ -198,10 +198,22 @@ CHECK_DST_DIR="${CHECK_DIR}/dst"     # empty dummy destination for rsync --dry-r
 # RSYNC OPTIONS (single source of truth)
 # The real copy (PHASE 3) and the space-check dry-run both expand these arrays,
 # so the dry-run is guaranteed to use exactly the same flags and excludes.
+#
+# BOOT (FAT32 -> FAT32): -r and -t only. FAT stores no owner, group, permissions or hardlinks
+#   (the --no-* flags make that explicit, and -H would fail on the target). -L copies what a
+#   symlink points to, because FAT cannot store symlinks.
+# ROOT (ext4 -> ext4): -a plus ACLs (-A), xattrs (-X: file capabilities live there) and hardlinks
+#   (-H). --numeric-ids copies uid/gid as numbers, without looking up names.
+#   -S (sparse) is deliberately NOT used: it turns any run of zeros into a hole, and a swapfile
+#   with holes cannot be activated by swapon.
+#   /boot/* is excluded: the new fstab mounts the BOOT partition over /boot, so anything under
+#   /boot on the ROOT partition would be hidden dead weight (the /boot directory is still created).
+# No -v: the file list is not needed (rsync errors still name the file) and bloats the log
+#   (about 15 MiB for a desktop-sized rootfs). The real copies add --stats for a summary instead.
 # ------------------------------------------------------------------------------
-RSYNC_BOOT_OPTS=(-rtHL --no-owner --no-group --no-perms)
-RSYNC_ROOT_OPTS=(-aAXv --delete
-    --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found"})
+RSYNC_BOOT_OPTS=(-rtL --no-owner --no-group --no-perms)
+RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --delete
+    --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found","/boot/*"})
 
 # ------------------------------------------------------------------------------
 # CLEANUP FUNCTION
@@ -255,8 +267,8 @@ fmt_bytes() {
 }
 
 # Runs rsync with the given options plus --dry-run --stats against the empty
-# destination and prints ONLY the two summary lines. With -v rsync lists every
-# file; filtering inside the pipe keeps that listing out of memory.
+# destination and prints ONLY the two summary lines (the grep drops everything else,
+# e.g. a file list if -v is ever added to the options).
 # Usage: rsync_dry_run_stats <src_dir> <rsync options...>
 rsync_dry_run_stats() {
     local src="$1"
@@ -546,6 +558,168 @@ validate_layout() {
 }
 
 # ------------------------------------------------------------------------------
+# TARGET DISK IN-USE GUARD
+# Repartitioning a disk whose partitions are mounted (or used as swap) fails late
+# and badly: the kernel cannot re-read the new partition table (EBUSY) and mkfs
+# refuses mounted filesystems, after the wipe has already happened. These helpers
+# detect that state before anything destructive and offer to release it.
+# ------------------------------------------------------------------------------
+
+# Prints one "<mountpoint length>\t<device>\t<mountpoint>" line for every mount (or
+# active swap, which lsblk reports as [SWAP]) on the target disk and its partitions,
+# deepest mountpoint first so that nested mounts are released in the right order.
+# A device mounted in N places yields N lines. Prints nothing when the target is free.
+# util-linux older than 2.37 has no MOUNTPOINTS column and reports a single mountpoint
+# per device; ensure_target_unmounted covers that by running repeated passes.
+list_target_mounts() {
+    local col=MOUNTPOINT dev mps mp
+
+    LC_ALL=C lsblk -dno MOUNTPOINTS "$TARGET_DISK" &>/dev/null && col=MOUNTPOINTS
+
+    LC_ALL=C lsblk -nrp -o NAME,"$col" "$TARGET_DISK" 2>/dev/null | while read -r dev mps; do
+        [ -n "$mps" ] || continue
+        # lsblk -r escapes spaces as \x20 and separates several mountpoints with \x0a
+        while IFS= read -r mp; do
+            [ -n "$mp" ] && printf '%s\t%s\t%s\n' "${#mp}" "$dev" "$mp"
+        done <<< "$(printf '%b' "$mps")"
+    done | sort -t $'\t' -k1,1nr
+}
+
+# Prints "PID (command)" for every process holding the directory $1 or anything under
+# it: as working directory, executable, open file or memory mapping. Reads /proc
+# directly, so it works where fuser/lsof are not installed.
+# Arguments: $1 - mountpoint.
+list_mount_holders() {
+    local mp="$1" p
+
+    for p in /proc/[0-9]*; do
+        if { readlink "$p/cwd" "$p/exe" "$p"/fd/* 2>/dev/null
+             awk '{ $1 = $2 = $3 = $4 = $5 = ""; sub(/^ +/, ""); print }' "$p/maps" 2>/dev/null
+           } | awk -v m="$mp" 'index($0, m "/") == 1 || $0 == m { found = 1; exit } END { exit !found }'; then
+            printf '%s (%s)\n' "${p#/proc/}" "$(cat "$p/comm" 2>/dev/null)"
+        fi
+    done
+}
+
+# Unmounts mountpoint $2, or disables swap on device $1 when $2 is [SWAP]. Never lazy
+# or forced: that would leave the disk busy and bring back the late failures.
+# Arguments: $1 - device, $2 - mountpoint or [SWAP].
+# Sets RELEASE_ERR to the tool's error output and returns the tool's exit code.
+release_target_device() {
+    if [ "$2" = "[SWAP]" ]; then
+        RELEASE_ERR=$(LC_ALL=C swapoff "$1" 2>&1)
+    else
+        RELEASE_ERR=$(LC_ALL=C umount "$2" 2>&1)
+    fi
+}
+
+# Makes sure nothing on the target disk is mounted or in use as swap. If something is,
+# asks whether to release it. A busy mountpoint shows which processes hold it and lets
+# the user close them and retry.
+# Returns 0 when the target is free, or 1 after reporting the failure. The user choosing
+# "Exit" ends the installer with status 0, like the critical warning does.
+ensure_target_unmounted() {
+    local pass n entries list line dev mp what holders holders_text
+    local -a lines
+
+    log_header "TARGET DISK MOUNT CHECK"
+
+    # One pass releases everything listed. Repeated passes are only needed with an lsblk that
+    # reports a single mountpoint per device (see list_target_mounts): a device mounted N
+    # times then needs N passes. The cap is a safety net against something that remounts as
+    # fast as it is unmounted (e.g. an automounter), not a limit on the number of mounts.
+    for ((pass = 1; pass <= 100; pass++)); do
+        entries=$(list_target_mounts)
+
+        if [ -z "$entries" ]; then
+            log "No mounts or swap in use on $TARGET_DISK."
+            return 0
+        fi
+
+        mapfile -t lines <<< "$entries"
+
+        if [ "$pass" -eq 1 ]; then
+
+            # The dialog shows at most 12 entries (it must fit the screen); the log gets all of them
+            list=""
+
+            n=0
+
+            log_warn "Target disk $TARGET_DISK is in use (${#lines[@]} mount(s)/swap):"
+
+            for line in "${lines[@]}"; do
+
+                IFS=$'\t' read -r _ dev mp <<< "$line"
+
+                log_warn "  $dev -> $mp"
+
+                n=$((n + 1))
+
+                [ "$n" -le 12 ] && list+="\n  $dev  ->  $mp"
+
+            done
+
+            [ "$n" -gt 12 ] && list+="\n  ... and $((n - 12)) more"
+
+            dialog --backtitle "$BACKTITLE" \
+                   --title "Target disk in use" \
+                   --yes-label "Unmount" \
+                   --no-label "Exit" \
+                   --yesno "\nThese are mounted or in use on $TARGET_DISK:\n$list\n\nThe disk cannot be repartitioned while it is in use.\nUnmount them now?" 0 0
+            if [ $? -ne 0 ]; then
+                log "Installation cancelled by user: target disk in use."
+                exit 0
+            fi
+        fi
+
+        for line in "${lines[@]}"; do
+            IFS=$'\t' read -r _ dev mp <<< "$line"
+
+            what="unmount $mp"
+            [ "$mp" = "[SWAP]" ] && what="disable swap on $dev"
+
+            while true; do
+                log "Trying to $what"
+                release_target_device "$dev" "$mp" && break
+
+                log_warn "Failed to $what: $RELEASE_ERR"
+
+                if [ "$mp" = "[SWAP]" ]; then
+                    holders_text="\n\nFree up memory or stop programs, then choose Retry."
+                else
+                    holders=$(list_mount_holders "$mp" | head -n 10)
+                    [ -n "$holders" ] || holders="(none identified)"
+                    log_warn "Processes using $mp:\n$holders"
+                    holders_text="\n\nProcesses using it:\n$holders\n\nClose them (from another terminal or the desktop), then choose Retry."
+                fi
+
+                dialog --backtitle "$BACKTITLE" \
+                       --title "Cannot release $dev" \
+                       --yes-label "Retry" \
+                       --no-label "Exit" \
+                       --yesno "\nFailed to $what:\n$RELEASE_ERR$holders_text" 0 0
+                if [ $? -ne 0 ]; then
+                    log "Installation cancelled by user: could not release $dev."
+                    exit 0
+                fi
+            done
+        done
+    done
+
+    if [ -z "$(list_target_mounts)" ]; then
+        log "No mounts or swap in use on $TARGET_DISK."
+        return 0
+    fi
+
+    log_error "Could not free $TARGET_DISK from active mounts."
+    dialog --backtitle "$BACKTITLE" \
+           --title "Error" \
+           --ok-label "OK" \
+           --msgbox "\nCould not free $TARGET_DISK from active mounts.\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." 10 60
+    return 1
+}
+
+# ------------------------------------------------------------------------------
 # KERNEL LOG LEVEL & TRAP HANDLER
 # Saves original kernel log level to restore on exit.
 # Suppresses kernel messages (dmesg -n 1) during installation to keep UI clean.
@@ -558,6 +732,10 @@ if [ -z "$ORIGINAL_LOG_LEVEL" ]; then ORIGINAL_LOG_LEVEL=7; fi
 # Set by the "Exit to Shell" path: it is printed AFTER the screen is cleared, otherwise it would be erased
 EXIT_NOTE=""
 
+# Temp file with the exit status of the wipe pipeline (PHASE 1). Declared here so on_exit can
+# remove it when the installer is interrupted while the wipe is running.
+WIPE_STATUS_FILE=""
+
 # Restores the terminal and kernel log level, cleans up mounts, and exits with
 # the status that triggered the EXIT, INT, or TERM trap.
 on_exit() {
@@ -565,6 +743,7 @@ on_exit() {
     trap - INT TERM EXIT
     tput cnorm
     cleanup_mounts
+    [ -n "$WIPE_STATUS_FILE" ] && rm -f "$WIPE_STATUS_FILE"
     dmesg -n "$ORIGINAL_LOG_LEVEL"
     clear
     echo "Installation finished or interrupted."
@@ -1040,9 +1219,13 @@ log_debug "Using partition prefix for root: '$PART_PREFIX_ROOT'"
 ACTUAL_BOOT="/dev/${ROOT_DISK}${PART_PREFIX_ROOT}1"
 ACTUAL_ROOT="/dev/${ROOT_DISK}${PART_PREFIX_ROOT}2"
 
-# Verify, before anything destructive happens, that the layout is valid and the data fits on the target
+# Pre-flight checks. Nothing destructive has happened yet, so a failure here leaves the disk untouched:
+#   1. the partition layout is valid
+#   2. the data to copy fits on the target
+#   3. nothing on the target disk is mounted or in use as swap (offers to unmount it)
 validate_layout || exit 1
 check_space_requirements || exit 1
+ensure_target_unmounted || exit 1
 
 dialog --colors \
        --backtitle "$BACKTITLE" \
@@ -1056,6 +1239,9 @@ if [ $EXIT_CODE -ne 0 ]; then
     log "Installation cancelled by user at critical warning."
     exit 0
 fi
+
+# The warning dialog may stay open for a while: re-check that nothing was mounted meanwhile
+ensure_target_unmounted || exit 1
 
 log_header "PHASE 1: DISK WIPE & PARTITIONING"
 
@@ -1149,8 +1335,14 @@ if [ "$ENV_INJECTION" == "true" ]; then
         log_debug "ENV_FILE is gzip compressed, decompressing on-the-fly via $GZ"
         log_debug "$GZ command: $GZ -dc $ENV_FILE | dd of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc"
 
-        "$GZ" -dc "$ENV_FILE" | dd of="$TARGET_DISK" bs=512 seek="$ENV_OFFSET" conv=notrunc >> "$TEMP_LOG" 2>&1
-        DD_EXIT_CODE=${PIPESTATUS[1]}
+        "$GZ" -dc "$ENV_FILE" 2>>"$TEMP_LOG" | dd of="$TARGET_DISK" bs=512 seek="$ENV_OFFSET" conv=notrunc >> "$TEMP_LOG" 2>&1
+        INJECT_PIPE_STATUS=("${PIPESTATUS[@]}")
+
+        log_debug "Injection pipeline exit codes ($GZ | dd): ${INJECT_PIPE_STATUS[0]} ${INJECT_PIPE_STATUS[1]}"
+
+        # dd's status first; if dd succeeded, a decompression failure still fails the injection
+        DD_EXIT_CODE=${INJECT_PIPE_STATUS[1]}
+        [ "$DD_EXIT_CODE" -eq 0 ] && DD_EXIT_CODE=${INJECT_PIPE_STATUS[0]}
 
     else
 
@@ -1161,12 +1353,12 @@ if [ "$ENV_INJECTION" == "true" ]; then
 
     fi
     
-    log_debug "dd exit code: $DD_EXIT_CODE"
+    log_debug "Injection exit code: $DD_EXIT_CODE"
         
-    if [ $DD_EXIT_CODE -ne 0 ]; then
+    if [ "$DD_EXIT_CODE" -ne 0 ]; then
 
         log_error "Environment injection failed! Exit code: $DD_EXIT_CODE"
-        log_debug "Checking if target disk is still accessible: $(ls -la $TARGET_DISK 2>&1)"
+        log_debug "Checking if target disk is still accessible: $(ls -la "$TARGET_DISK" 2>&1)"
 
         dialog --msgbox "Error injecting U-Boot environment.\nCheck log." 8 50
 
@@ -1328,7 +1520,7 @@ log_debug "mkfs.vfat exit code: $MKFS_VFAT_EXIT"
 if [ $MKFS_VFAT_EXIT -ne 0 ]; then
     
     log_error "Failed to format BOOT partition. Exit code: $MKFS_VFAT_EXIT"
-    log_debug "Checking partition state: $(file -s $TARGET_BOOT 2>&1)"
+    log_debug "Checking partition state: $(blkid -p "$TARGET_BOOT" 2>&1 || echo "(blkid exit code $?)")"
     
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
@@ -1340,7 +1532,7 @@ if [ $MKFS_VFAT_EXIT -ne 0 ]; then
 fi
 
 log "BOOT partition formatted successfully."
-log_debug "BOOT partition details: $(blkid $TARGET_BOOT 2>/dev/null)"
+log_debug "BOOT partition details: $(blkid "$TARGET_BOOT" 2>/dev/null)"
 
 log "Formatting ROOT (ext4)..."
 log_debug "mkfs.ext4 command: mkfs.ext4 -F -q -L ROOTFS $TARGET_ROOT"
@@ -1353,7 +1545,7 @@ log_debug "mkfs.ext4 exit code: $MKFS_EXT4_EXIT"
 if [ $MKFS_EXT4_EXIT -ne 0 ]; then
     
     log_error "Failed to format ROOT partition. Exit code: $MKFS_EXT4_EXIT"
-    log_debug "Checking partition state: $(file -s $TARGET_ROOT 2>&1)"
+    log_debug "Checking partition state: $(blkid -p "$TARGET_ROOT" 2>&1 || echo "(blkid exit code $?)")"
     
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
@@ -1365,7 +1557,7 @@ if [ $MKFS_EXT4_EXIT -ne 0 ]; then
 fi
 
 log "ROOT partition formatted successfully."
-log_debug "ROOT partition details: $(blkid $TARGET_ROOT 2>/dev/null)"
+log_debug "ROOT partition details: $(blkid "$TARGET_ROOT" 2>/dev/null)"
 
 log_header "PHASE 3: MOUNTING & COPYING"
 
@@ -1431,24 +1623,25 @@ fi
 
 log "All partitions mounted successfully."
 log_debug "Mount verification:"
-log_debug "  Source BOOT files: $(ls -1 $MNT_SRC_BOOT 2>/dev/null | wc -l) items"
-log_debug "  Source ROOT files: $(ls -1 $MNT_SRC_ROOT 2>/dev/null | wc -l) items"
-log_debug "  Target BOOT files: $(ls -1 $MNT_TGT_BOOT 2>/dev/null | wc -l) items (should be 0)"
-log_debug "  Target ROOT files: $(ls -1 $MNT_TGT_ROOT 2>/dev/null | wc -l) items (should be 1 - lost+found)"
+log_debug "  Source BOOT files: $(ls -1 "$MNT_SRC_BOOT" 2>/dev/null | wc -l) items"
+log_debug "  Source ROOT files: $(ls -1 "$MNT_SRC_ROOT" 2>/dev/null | wc -l) items"
+log_debug "  Target BOOT files: $(ls -1 "$MNT_TGT_BOOT" 2>/dev/null | wc -l) items (should be 0)"
+log_debug "  Target ROOT files: $(ls -1 "$MNT_TGT_ROOT" 2>/dev/null | wc -l) items (should be 1 - lost+found)"
 
 log "Starting CP for BOOT partition..."
 
-BOOT_SRC_SIZE=$(du -sh "$MNT_SRC_BOOT" 2>/dev/null | cut -f1)
+BOOT_SRC_SIZE=$(df -h "$MNT_SRC_BOOT" 2>/dev/null | cut -f1)
 log_debug "Source BOOT size: $BOOT_SRC_SIZE"
-log_debug "Source BOOT contents: $(ls -la $MNT_SRC_BOOT 2>/dev/null | head -20)"
-log_debug "rsync command: rsync ${RSYNC_BOOT_OPTS[*]} $MNT_SRC_BOOT/ $MNT_TGT_BOOT/"
+log_debug "Source BOOT contents: $(ls -la "$MNT_SRC_BOOT" 2>/dev/null | head -20)"
+log_debug "rsync command: rsync ${RSYNC_BOOT_OPTS[*]} --stats $MNT_SRC_BOOT/ $MNT_TGT_BOOT/"
 
 dialog --backtitle "$BACKTITLE" \
        --title "Wait" \
        --infobox "\nCopying BOOT partition data...\n\nThis may take a while. Please wait." 7 60
 
-# Options are defined in RSYNC_BOOT_OPTS (top of the script), shared with the space check
-rsync "${RSYNC_BOOT_OPTS[@]}" "$MNT_SRC_BOOT"/ "$MNT_TGT_BOOT"/ >> "$TEMP_LOG" 2>&1
+# Options are defined in RSYNC_BOOT_OPTS (top of the script), shared with the space check.
+# --stats is added here only: it leaves a summary in the log (the dry-run adds its own).
+rsync "${RSYNC_BOOT_OPTS[@]}" --stats "$MNT_SRC_BOOT"/ "$MNT_TGT_BOOT"/ >> "$TEMP_LOG" 2>&1
 CP_BOOT_EXIT=$?
 
 log_debug "cp exit code: $CP_BOOT_EXIT"
@@ -1456,7 +1649,7 @@ log_debug "cp exit code: $CP_BOOT_EXIT"
 if [ $CP_BOOT_EXIT -ne 0 ]; then
     
     log_error "Failed to copy BOOT partition data. Exit code: $CP_BOOT_EXIT"
-    log_debug "Target BOOT free space: $(df -h $MNT_TGT_BOOT 2>/dev/null | tail -1)"
+    log_debug "Target BOOT free space: $(df -h "$MNT_TGT_BOOT" 2>/dev/null | tail -1)"
     
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
@@ -1468,29 +1661,30 @@ if [ $CP_BOOT_EXIT -ne 0 ]; then
 fi
 
 log "BOOT partition copy completed successfully."
-log_debug "Target BOOT size after copy: $(du -sh $MNT_TGT_BOOT 2>/dev/null | cut -f1)"
-log_debug "Target BOOT files: $(ls -1 $MNT_TGT_BOOT 2>/dev/null | wc -l) items"
+log_debug "Target BOOT size after copy: $(df -h "$MNT_TGT_BOOT" 2>/dev/null | cut -f1)"
+log_debug "Target BOOT files: $(ls -1 "$MNT_TGT_BOOT" 2>/dev/null | wc -l) items"
 
 log "Starting RSYNC for ROOT partition..."
 
-ROOT_SRC_SIZE=$(du -sh "$MNT_SRC_ROOT" --exclude="$MNT_SRC_ROOT/dev" --exclude="$MNT_SRC_ROOT/proc" --exclude="$MNT_SRC_ROOT/sys" --exclude="$MNT_SRC_ROOT/tmp" --exclude="$MNT_SRC_ROOT/run" --exclude="$MNT_SRC_ROOT/mnt" --exclude="$MNT_SRC_ROOT/media" 2>/dev/null | cut -f1)
+ROOT_SRC_SIZE=$(df -h "$MNT_SRC_ROOT" --exclude="$MNT_SRC_ROOT/dev" --exclude="$MNT_SRC_ROOT/proc" --exclude="$MNT_SRC_ROOT/sys" --exclude="$MNT_SRC_ROOT/tmp" --exclude="$MNT_SRC_ROOT/run" --exclude="$MNT_SRC_ROOT/mnt" --exclude="$MNT_SRC_ROOT/media" 2>/dev/null | cut -f1)
 log_debug "Source ROOT size (excluding virtual fs): $ROOT_SRC_SIZE"
-log_debug "Target ROOT free space: $(df -h $MNT_TGT_ROOT 2>/dev/null | tail -1)"
-log_debug "rsync exclude list: /dev, /proc, /sys, /tmp, /run, /mnt, /media, /lost+found"
-log_debug "rsync command: rsync ${RSYNC_ROOT_OPTS[*]} $MNT_SRC_ROOT/ $MNT_TGT_ROOT/"
+log_debug "Target ROOT free space: $(df -h "$MNT_TGT_ROOT" 2>/dev/null | tail -1)"
+log_debug "rsync exclude list: /dev/*, /proc/*, /sys/*, /tmp/*, /run/*, /mnt/*, /media/*, /lost+found, /boot/*"
+log_debug "Source ROOT /boot contents (hidden by the BOOT mount, not copied): $(ls -A "$MNT_SRC_ROOT/boot" 2>/dev/null | head -20)"
+log_debug "rsync command: rsync ${RSYNC_ROOT_OPTS[*]} --stats $MNT_SRC_ROOT/ $MNT_TGT_ROOT/"
 
 dialog --backtitle "$BACKTITLE" \
        --title "Wait" \
        --infobox "\nCopying ROOT partition data...\n\nThis may take a while. Please wait." 7 60
 
-# ------------------------------------------------------------------------------
 # ROOT PARTITION COPY (rsync)
-# Flags: -a (archive), -A (ACLs), -X (xattrs), -v (verbose), --delete (sync)
-# Excludes virtual filesystems and temporary directories that should not
-# be copied to the target system.
+# Flags: -a (archive), -A (ACLs), -X (xattrs), -H (hardlinks), --numeric-ids, --delete (sync)
+# Excludes virtual filesystems, temporary directories and the contents of /boot (the BOOT
+# partition is mounted over it) that should not be copied to the target system.
 # ------------------------------------------------------------------------------
-# Options are defined in RSYNC_ROOT_OPTS (top of the script), shared with the space check
-rsync "${RSYNC_ROOT_OPTS[@]}" \
+# Options are defined in RSYNC_ROOT_OPTS (top of the script), shared with the space check.
+# --stats is added here only: it leaves a summary in the log (the dry-run adds its own).
+rsync "${RSYNC_ROOT_OPTS[@]}" --stats \
       "$MNT_SRC_ROOT"/ \
       "$MNT_TGT_ROOT"/ >> "$TEMP_LOG" 2>&1
 RSYNC_EXIT=$?
@@ -1508,7 +1702,7 @@ if [ $RSYNC_EXIT -ne 0 ] && [ $RSYNC_EXIT -ne 24 ]; then
     log_error "Failed to copy ROOT partition data. rsync exit code: $RSYNC_EXIT"
     log_debug "rsync exit codes: 0=success, 23=partial transfer (some files could not be transferred)"
     log_debug "rsync exit codes: 24=some source files vanished, 25=max delete limit reached"
-    log_debug "Target ROOT free space: $(df -h $MNT_TGT_ROOT 2>/dev/null | tail -1)"
+    log_debug "Target ROOT free space: $(df -h "$MNT_TGT_ROOT" 2>/dev/null | tail -1)"
     
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
@@ -1520,8 +1714,7 @@ if [ $RSYNC_EXIT -ne 0 ] && [ $RSYNC_EXIT -ne 24 ]; then
 fi
 
 log "ROOT partition copy completed successfully."
-log_debug "Target ROOT size after copy: $(du -sh $MNT_TGT_ROOT 2>/dev/null | cut -f1)"
-log_debug "Target ROOT disk usage: $(df -h $MNT_TGT_ROOT 2>/dev/null | tail -1)"
+log_debug "Target ROOT disk usage: $(df -h "$MNT_TGT_ROOT" 2>/dev/null | tail -1)"
 
 log_header "PHASE 4: CONFIGURATION & UUIDs"
 
@@ -1568,8 +1761,8 @@ if [ -z "$NEW_UUID_ROOT" ] || [ -z "$NEW_UUID_BOOT" ]; then
     log_debug "UUID_BOOT empty: $([ -z "$NEW_UUID_BOOT" ] && echo 'YES' || echo 'NO')"
     log_debug "UUID_ROOT empty: $([ -z "$NEW_UUID_ROOT" ] && echo 'YES' || echo 'NO')"
     log_debug "Attempting alternate UUID detection methods..."
-    log_debug "lsblk UUID for BOOT: $(lsblk -no UUID $TARGET_BOOT 2>/dev/null)"
-    log_debug "lsblk UUID for ROOT: $(lsblk -no UUID $TARGET_ROOT 2>/dev/null)"
+    log_debug "lsblk UUID for BOOT: $(lsblk -no UUID "$TARGET_BOOT" 2>/dev/null)"
+    log_debug "lsblk UUID for ROOT: $(lsblk -no UUID "$TARGET_ROOT" 2>/dev/null)"
     
     dialog --msgbox "Critical Error: Could not read new UUIDs." 10 60
 
@@ -1609,7 +1802,7 @@ else
 
     log "armbianEnv.txt not found. It will be created from template."
     log_debug "Expected location was: $ARMBIANENV_FILE"
-    log_debug "BOOT partition contents: $(ls -la $MNT_TGT_BOOT 2>/dev/null)"
+    log_debug "BOOT partition contents: $(ls -la "$MNT_TGT_BOOT" 2>/dev/null)"
 
     # ------------------------------------------------------------------
     # DTB (DEVICE TREE BLOB) SELECTION
@@ -1631,7 +1824,7 @@ else
     log_var DTB_SEARCH_DIR
 
     log "Scanning for DTBs in $DTB_SEARCH_DIR..."
-    log_debug "DTB directory contents: $(ls $DTB_SEARCH_DIR 2>/dev/null | head -20)"
+    log_debug "DTB directory contents: $(ls "$DTB_SEARCH_DIR" 2>/dev/null | head -20)"
 
     DTB_OPTIONS=()
 
