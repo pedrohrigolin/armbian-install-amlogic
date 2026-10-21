@@ -271,16 +271,23 @@ fmt_bytes() {
 # e.g. a file list if -v is ever added to the options).
 # Usage: rsync_dry_run_stats <src_dir> <rsync options...>
 rsync_dry_run_stats() {
+
     local src="$1"
     local rc
+
     shift
+
     LC_ALL=C rsync "$@" --dry-run --stats "$src"/ "$CHECK_DST_DIR"/ 2>>"$TEMP_LOG" \
         | grep -E '^(Number of files|Total file size)'
+
     # Return rsync's own exit status (the pipeline would return grep's).
     # 24 = files vanished while scanning the running system: not an error.
     rc=${PIPESTATUS[0]}
+
     [ "$rc" -eq 24 ] && rc=0
+
     return "$rc"
+
 }
 
 # Unmounts the space-check mounts and removes its temporary directories.
@@ -332,7 +339,9 @@ check_space_requirements() {
 
     # --- Target layout ------------------------------------------------------
     disk_bytes=$(lsblk -b -n -d -o SIZE "$TARGET_DISK" 2>/dev/null | head -n1)
+
     [[ "$disk_bytes" =~ ^[0-9]+$ ]] || disk_bytes=0
+
     root_cap=$(( disk_bytes - P2_START * 512 ))
 
     log_debug "Target disk: $disk_bytes bytes | P2_START: $P2_START sectors | target ROOT capacity: $root_cap bytes"
@@ -572,17 +581,24 @@ validate_layout() {
 # util-linux older than 2.37 has no MOUNTPOINTS column and reports a single mountpoint
 # per device; ensure_target_unmounted covers that by running repeated passes.
 list_target_mounts() {
+
     local col=MOUNTPOINT dev mps mp
 
     LC_ALL=C lsblk -dno MOUNTPOINTS "$TARGET_DISK" &>/dev/null && col=MOUNTPOINTS
 
     LC_ALL=C lsblk -nrp -o NAME,"$col" "$TARGET_DISK" 2>/dev/null | while read -r dev mps; do
+
         [ -n "$mps" ] || continue
+
         # lsblk -r escapes spaces as \x20 and separates several mountpoints with \x0a
         while IFS= read -r mp; do
+
             [ -n "$mp" ] && printf '%s\t%s\t%s\n' "${#mp}" "$dev" "$mp"
+
         done <<< "$(printf '%b' "$mps")"
+
     done | sort -t $'\t' -k1,1nr
+
 }
 
 # Prints "PID (command)" for every process holding the directory $1 or anything under
@@ -590,15 +606,21 @@ list_target_mounts() {
 # directly, so it works where fuser/lsof are not installed.
 # Arguments: $1 - mountpoint.
 list_mount_holders() {
+
     local mp="$1" p
 
     for p in /proc/[0-9]*; do
+    
         if { readlink "$p/cwd" "$p/exe" "$p"/fd/* 2>/dev/null
              awk '{ $1 = $2 = $3 = $4 = $5 = ""; sub(/^ +/, ""); print }' "$p/maps" 2>/dev/null
            } | awk -v m="$mp" 'index($0, m "/") == 1 || $0 == m { found = 1; exit } END { exit !found }'; then
+    
             printf '%s (%s)\n' "${p#/proc/}" "$(cat "$p/comm" 2>/dev/null)"
+    
         fi
+    
     done
+
 }
 
 # Unmounts mountpoint $2, or disables swap on device $1 when $2 is [SWAP]. Never lazy
@@ -606,11 +628,13 @@ list_mount_holders() {
 # Arguments: $1 - device, $2 - mountpoint or [SWAP].
 # Sets RELEASE_ERR to the tool's error output and returns the tool's exit code.
 release_target_device() {
+
     if [ "$2" = "[SWAP]" ]; then
         RELEASE_ERR=$(LC_ALL=C swapoff "$1" 2>&1)
     else
         RELEASE_ERR=$(LC_ALL=C umount "$2" 2>&1)
     fi
+
 }
 
 # Makes sure nothing on the target disk is mounted or in use as swap. If something is,
@@ -619,6 +643,7 @@ release_target_device() {
 # Returns 0 when the target is free, or 1 after reporting the failure. The user choosing
 # "Exit" ends the installer with status 0, like the critical warning does.
 ensure_target_unmounted() {
+    
     local pass n entries list line dev mp what holders holders_text
     local -a lines
 
@@ -762,6 +787,440 @@ is_gxl_family() {
     done < "$dt_file"
 
     return 1
+
+}
+
+# Largest disk an MBR partition table can address: 2^32 sectors x 512 bytes.
+MBR_MAX_BYTES=2199023255552            # 2 TiB: MBR addressing limit
+
+# Root of the sysfs tree. Overridable only so the functions can be tested
+# against a fake tree; always /sys in real use.
+SYSFS="${SYSFS:-/sys}"
+
+# --- small helpers ------------------------------------------------------------
+
+# ------------------------------------------------------------------------------
+# trim: strip leading and trailing whitespace from a string.
+#
+# Pure helper with no side effects (forks one sed). Whitespace inside the
+# string is kept; disk_name squeezes it separately.
+#
+# Args:     $1  text to trim
+# Output:   the trimmed text on stdout
+# Returns:  0
+# ------------------------------------------------------------------------------
+trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$1"; }
+
+# ------------------------------------------------------------------------------
+# human_size: format a byte count as a short decimal string.
+#
+# Decimal units (1 GB = 10^9 bytes) on purpose, like balenaEtcher: they match
+# the capacity printed on the package, so a "64 GB" card shows as "63.9 GB"
+# instead of "59.5 GiB". There is no KB tier: anything under 1 GB is rounded to
+# whole MB (and anything under 0.5 MB shows as "0 MB").
+#
+# Args:     $1  size in bytes (integer)
+# Output:   "1.0 TB", "63.9 GB" or "512 MB" on stdout
+# Returns:  0
+# Needs:    awk
+# ------------------------------------------------------------------------------
+human_size() {   # bytes -> "63.9 GB" (decimal units, like balenaEtcher)
+    awk -v b="$1" 'BEGIN {
+        if (b >= 1e12)     printf "%.1f TB", b / 1e12
+        else if (b >= 1e9) printf "%.1f GB", b / 1e9
+        else               printf "%.0f MB", b / 1e6
+    }'
+}
+
+# ------------------------------------------------------------------------------
+# shorten: truncate a string in the MIDDLE so both ends stay visible.
+#
+# Used for device names, where the tail is often the informative part. The
+# marker is ASCII "..." rather than the Unicode ellipsis: serial and Linux
+# consoles frequently cannot render the latter. The result is exactly <width>
+# characters long when truncated, and the original text when it already fits.
+#
+# Args:     $1  text
+#           $2  maximum width in columns; must be >= 4 (with 3 or less the
+#               tail length becomes 0 and bash prints the whole string).
+#               build_disk_menu guarantees >= 16.
+# Output:   the (possibly shortened) text on stdout, no trailing newline
+# Returns:  0
+# ------------------------------------------------------------------------------
+shorten() {      # shorten "text" width -> middle truncation with ASCII "..."
+    local s="$1" w="$2" keep h t
+    if [ "${#s}" -le "$w" ]; then printf '%s' "$s"; return; fi
+    keep=$(( w - 3 )); h=$(( keep / 2 )); t=$(( keep - h ))
+    printf '%s...%s' "${s:0:h}" "${s: -t}"
+}
+
+# --- device information ---------------------------------------------------------
+
+# ------------------------------------------------------------------------------
+# is_emmc_chip: decide whether an MMC-protocol device is an eMMC chip.
+#
+# DTB-independent by design. It uses only signals that come from the chip's own
+# EXT_CSD register, which the kernel exposes in sysfs. The device tree's
+# fixed/removable flag (device/removable) is deliberately NOT used: a community
+# DTB that forgot `non-removable` would make a soldered eMMC look removable.
+#
+# Any ONE of these is proof (all are positive-only signals):
+#   1. boot partitions   /sys/block/<n>boot0 exists         (BOOT_SIZE_MULT > 0)
+#   2. RPMB partition    device/mmcblk*rpmb exists          (RPMB_SIZE_MULT > 0)
+#   3. health reporting  device/pre_eol_info present and != 0x00
+#   4. FFU support       device/ffu_capable = 1             (eMMC 5.0 feature)
+#
+# Deliberately ignored:
+#   - rev          a high revision alone proves nothing
+#   - cmdq_en      says whether the DRIVER enabled command queuing, not whether
+#                  the chip supports it (0 on a 5.1 chip in practice)
+#   - removable    comes from the device tree (see above)
+#
+# Limitation: if none of the four is present the answer is "not proven", and
+# the caller labels the device "MMC". A genuine eMMC with none of them is rare
+# and is only mislabelled; nothing in the installer branches on the label.
+#
+# Only meaningful when device/type is "MMC". disk_kind never calls it for SD.
+#
+# Args:     $1  kernel name (e.g. "mmcblk1"), NOT the /dev path
+# Globals:  SYSFS (read)
+# Returns:  0 = eMMC, 1 = not proven
+# ------------------------------------------------------------------------------
+is_emmc_chip() {   # DTB-independent: only signals that come from the chip itself
+
+    local n="$1" d="$SYSFS/block/$1/device" v
+
+    [ -e "$SYSFS/block/${n}boot0" ] && return 0                       # boot partitions
+
+    compgen -G "$d/mmcblk*rpmb" >/dev/null && return 0                # RPMB partition
+
+    v=$(cat "$d/pre_eol_info" 2>/dev/null)
+
+    [ -n "$v" ] && [ "$v" != "0x00" ] && return 0                     # health reporting
+
+    [ "$(cat "$d/ffu_capable" 2>/dev/null)" = "1" ] && return 0       # FFU (eMMC 5.0+)
+
+    return 1
+
+}
+
+# ------------------------------------------------------------------------------
+# disk_kind: short label for the kind of device, shown in the menu.
+#
+# Labels: eMMC | MMC | SD | NVMe | <transport> [HDD]
+#   mmcblk*  sysfs device/type decides: SD -> "SD"; MMC -> "eMMC" when
+#            is_emmc_chip says so, otherwise "MMC"; unreadable type -> "MMC".
+#   nvme*    "NVMe".
+#   others   the transport lsblk reports in TRAN, upper-cased (USB, SATA, ...),
+#            "Disk" when unknown, plus " HDD" when queue/rotational is 1.
+#
+# Caveat: rotational=1 is the kernel default and most USB flash drives never
+# clear it, so many pendrives are labelled "USB HDD". The label is cosmetic;
+# nothing branches on it.
+#
+# Args:     $1  device node (/dev/...)
+# Globals:  SYSFS (read)
+# Output:   the label on stdout
+# Returns:  0
+# ------------------------------------------------------------------------------
+disk_kind() {    # eMMC | SD | NVMe | USB | USB HDD | SATA | ...
+
+    local dev="$1" n="${1##*/}" tran rota
+
+    case "$n" in
+
+        mmcblk*)
+
+            case "$(cat "$SYSFS/block/$n/device/type" 2>/dev/null)" in
+                SD)  echo "SD" ;;
+                MMC) if is_emmc_chip "$n"; then echo "eMMC"; else echo "MMC"; fi ;;
+                *)   echo "MMC" ;;
+            esac ;;
+
+        nvme*)
+            echo "NVMe" ;;
+        *)
+            tran=$(lsblk -dno TRAN "$dev" 2>/dev/null | head -n1)
+
+            rota=$(cat "$SYSFS/block/$n/queue/rotational" 2>/dev/null)
+
+            tran="${tran^^}"
+            : "${tran:=Disk}"
+            [ "$rota" = "1" ] && tran="$tran HDD"
+
+            echo "$tran" ;;
+
+    esac
+}
+
+# ------------------------------------------------------------------------------
+# disk_name: product name for the menu line.
+#
+#   mmcblk*  sysfs device/name, the product name from the card's CID register
+#            (e.g. "8GTF4R"). These are terse chip identifiers, not marketing
+#            names.
+#   others   lsblk VENDOR + MODEL. The libata placeholder vendor "ATA" is
+#            dropped because it appears on every SATA disk and says nothing.
+#
+# lsblk pads both fields with spaces, so runs of whitespace are squeezed to a
+# single space. Falls back to "Unknown" when nothing could be read.
+#
+# Args:     $1  device node (/dev/...)
+# Globals:  SYSFS (read)
+# Output:   the name on stdout
+# Returns:  0
+# ------------------------------------------------------------------------------
+disk_name() {    # product name: sysfs for mmc, VENDOR + MODEL for the rest
+
+    local dev="$1" n="${1##*/}" v m
+
+    case "$n" in
+
+        mmcblk*)
+            m=$(cat "$SYSFS/block/$n/device/name" 2>/dev/null) ;;
+        *)
+            v=$(trim "$(lsblk -dno VENDOR "$dev" 2>/dev/null | head -n1)")
+            m=$(lsblk -dno MODEL "$dev" 2>/dev/null | head -n1)
+            [ "$v" = "ATA" ] && v=""      # libata placeholder, says nothing useful
+            m="$v $m" ;;
+
+    esac
+
+    m=$(trim "$(tr -s '[:space:]' ' ' <<<"$m")")   # squeeze lsblk's padding
+
+    echo "${m:-Unknown}"
+
+}
+
+# ------------------------------------------------------------------------------
+# disk_badges: warning badge for a menu line (currently eMMC wear only).
+#
+# Reads device/pre_eol_info of mmcblk* devices. Per the eMMC specification:
+#   0x02  "EOL warning"   reserved blocks mostly consumed (about 80%)
+#   0x03  "EOL urgent"    reserved blocks nearly exhausted (about 90%)
+# Prints nothing for 0x00 (not reported), 0x01 (normal), SD cards and every
+# non-MMC device. Many cheap chips report 0x00 forever, so the absence of a
+# badge is NOT a health guarantee.
+#
+# Args:     $1  device node (/dev/...)
+# Globals:  SYSFS (read)
+# Output:   the badge text on stdout, or nothing
+# Returns:  0
+# ------------------------------------------------------------------------------
+disk_badges() {  # disk_badges dev -> warning badge (eMMC wear), or nothing
+
+    local n="${1##*/}" eol
+
+    if [[ "$n" == mmcblk* && -r "$SYSFS/block/$n/device/pre_eol_info" ]]; then
+
+        eol=$(cat "$SYSFS/block/$n/device/pre_eol_info" 2>/dev/null)
+
+        case "$eol" in
+            0x02) echo "EOL warning" ;;
+            0x03) echo "EOL urgent" ;;
+        esac
+
+    fi
+
+}
+
+# ------------------------------------------------------------------------------
+# disk_skip_reason: decide whether a disk must NOT be offered as install target.
+#
+# Prints a short reason and returns at the FIRST failing check; prints nothing
+# when the disk is usable. The verdict is the output, not the exit status:
+#     reason=$(disk_skip_reason "$dev" "$size")
+#     [ -n "$reason" ] && skip
+#
+# Checks, in order:
+#   1. well-known non-targets by name (loop, ram, zram, nbd, sr, md, dm-, and
+#      the eMMC boot/rpmb hardware partitions). Friendly reasons only.
+#   2. device-type allowlist: only mmcblk<N>, sd<X> and nvme<N>n<M> pass.
+#      This is the REAL gate. It also rejects what lsblk lists as TYPE=disk but
+#      is not a plain block disk (mtdblock/NAND, ubiblock, null_blk, ...).
+#      Editing check 1 never changes what is accepted.
+#   3. the disk the system is running from (name equals $ROOT_DISK)
+#   4. no media (size 0, e.g. an empty card reader)
+#   5. read-only (blockdev --getro), e.g. an SD with the lock switch on
+#   6. logical sector size other than 512 (4Kn): the installer's offset and
+#      partition math assumes 512-byte sectors
+#   7. larger than 2 TiB: the MBR limit ($MBR_MAX_BYTES)
+#
+# Partitions that are mounted or in use as swap are NOT a reason to skip a disk:
+# ensure_target_unmounted offers to release them after the selection.
+#
+# Args:     $1  device node (/dev/...)
+#           $2  size in bytes
+# Globals:  ROOT_DISK (read, optional, a name like "mmcblk1"), MBR_MAX_BYTES
+# Output:   the reason on stdout, or nothing when the disk is usable
+# Returns:  0 (always)
+# ------------------------------------------------------------------------------
+disk_skip_reason() {   # disk_skip_reason dev size_bytes -> reason, or nothing if usable
+
+    local dev="$1" size="$2" n="${1##*/}"
+
+    case "$n" in
+        loop*|ram*|zram*|nbd*|sr*|md*|dm-*) echo "virtual device"; return ;;
+        mmcblk*boot[0-9]|mmcblk*rpmb)        echo "eMMC hardware partition"; return ;;
+    esac
+
+    # Real gate: only these device types can ever be offered. Everything above is
+    # just a friendlier skip reason; editing it never changes what is accepted.
+    if ! [[ "$n" =~ ^(mmcblk[0-9]+|sd[a-z]+|nvme[0-9]+n[0-9]+)$ ]]; then
+        echo "unsupported device type"; return
+    fi
+
+    if [ -n "${ROOT_DISK:-}" ] && [ "$n" = "$ROOT_DISK" ]; then
+        echo "running system disk"; return
+    fi
+
+    if [ "$size" -eq 0 ]; then
+        echo "no media (size 0)"; return
+    fi
+
+    if [ "$(blockdev --getro "$dev" 2>/dev/null)" = "1" ]; then
+        echo "read-only"; return
+    fi
+
+    if [ "$(blockdev --getss "$dev" 2>/dev/null)" != "512" ]; then
+        echo "sector size is not 512"; return
+    fi
+
+    if [ "$size" -gt "$MBR_MAX_BYTES" ]; then
+        echo "larger than 2 TiB (MBR limit)"; return
+    fi
+
+}
+
+# --- menu ------------------------------------------------------------------------
+
+# ------------------------------------------------------------------------------
+# build_disk_menu: enumerate candidate disks and prepare the dialog menu.
+#
+# Walks `lsblk -d` entries of TYPE=disk, drops every disk disk_skip_reason
+# rejects, and builds one menu line per survivor:
+#     <size> <kind> <name> [! <badge>]
+# Size and kind are fixed-width columns (8 each); the name is padded and
+# shortened to the terminal width so badges line up. The menu TAG is the
+# device node itself, so dialog hands the path straight back and no index
+# mapping is needed.
+#
+# Width budget: one dialog menu line is the tag (12) + 2 spaces + the item, and the item
+# is size (8) + kind (8) + 2 spaces between the columns + name + a 14-column badge reserve
+# (" ! " + "EOL warning", the longest badge), with about 7 columns lost to the borders
+# (measured with dialog in 80 and 100 column terminals). Hence name width = box width - 53,
+# never below 16.
+#
+# Globals read:  ROOT_DISK, MBR_MAX_BYTES, SYSFS, DISK_MENU_WIDTH (optional
+#                override of the box width, mainly for tests)
+# Globals set (reset on every call):
+#   DISK_MENU     array of tag/item pairs, ready for `dialog --menu`
+#   DISK_SKIPPED  array of "dev: reason" for every rejected disk
+#   DISK_BOX_W    dialog box width to use with this menu
+#
+# Side effects: none (read-only). Runs blockdev, lsblk and sysfs reads for each
+#               disk, which can take a second or two on slow media.
+# Returns:      0. An empty DISK_MENU means nothing is eligible.
+# ------------------------------------------------------------------------------
+build_disk_menu() {   # fills DISK_MENU=(tag item ...), DISK_SKIPPED=(...), DISK_BOX_W
+
+    DISK_MENU=()
+    DISK_SKIPPED=()
+
+    local box_w name_w dev size reason kind name badges text line
+
+    box_w="${DISK_MENU_WIDTH:-$(( $(tput cols 2>/dev/null || echo 80) - 4 ))}"
+
+    [ "$box_w" -gt 100 ] && box_w=100
+    
+    DISK_BOX_W="$box_w"
+
+    # dialog menu line = tag (12) + 2 spaces + item; item = size (8) + kind (8) + 2 spaces
+    # between the columns + name + badge reserve (14: " ! " + "EOL warning", the longest
+    # badge), with ~7 columns lost to the borders.
+    name_w=$(( box_w - 53 ))
+
+    [ "$name_w" -lt 16 ] && name_w=16
+
+    while read -r dev; do
+
+        [ -n "$dev" ] || continue
+        size=$(blockdev --getsize64 "$dev" 2>/dev/null)
+        : "${size:=0}"
+
+        reason=$(disk_skip_reason "$dev" "$size")
+    
+        if [ -n "$reason" ]; then
+            DISK_SKIPPED+=("$dev: $reason")
+            continue
+        fi
+
+        kind=$(disk_kind "$dev")
+        name=$(disk_name "$dev")
+        badges=$(disk_badges "$dev")
+        text=$(shorten "$name" "$name_w")
+
+        if [ -n "$badges" ]; then
+            line=$(printf '%-8s %-8s %-*s ! %s' "$(human_size "$size")" "$kind" "$name_w" "$text" "$badges")
+        else
+            line=$(printf '%-8s %-8s %s' "$(human_size "$size")" "$kind" "$text")
+        fi
+
+        DISK_MENU+=("$dev" "$line")
+
+    done < <(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}')
+    
+}
+
+# ------------------------------------------------------------------------------
+# select_target_disk: show the disk menu and let the user pick the target.
+#
+# Builds the menu with build_disk_menu. When no disk is eligible it shows a
+# msgbox listing every skipped disk with its reason, so "why isn't my disk
+# listed?" is answered on screen. Otherwise it shows a `dialog --menu` (at most
+# 10 rows visible, scrolling beyond that). The warning text only reminds the
+# user that the choice is destructive; nothing is written here.
+#
+# The dialog is drawn on /dev/tty: `2>&1 >/dev/tty` swaps the streams so the
+# selection (dialog writes it to stderr) is captured by $(...) while the UI
+# stays on screen.
+#
+# Globals read:  BACKTITLE, plus those of build_disk_menu
+# Globals set:   TARGET_DISK (device node, e.g. /dev/mmcblk1), plus DISK_MENU,
+#                DISK_SKIPPED and DISK_BOX_W from build_disk_menu
+# Returns:       0  TARGET_DISK was set
+#                1  the user cancelled ("Exit") OR nothing was eligible.
+#                   Callers can tell them apart: nothing eligible means
+#                   ${#DISK_MENU[@]} is 0.
+# Needs:         dialog
+# ------------------------------------------------------------------------------
+select_target_disk() {   # sets TARGET_DISK; returns 1 if cancelled or nothing to offer
+
+    build_disk_menu
+
+    if [ "${#DISK_MENU[@]}" -eq 0 ]; then
+
+        local skipped="  (none)"
+
+        [ "${#DISK_SKIPPED[@]}" -gt 0 ] && skipped=$(printf '  %s\n' "${DISK_SKIPPED[@]}")
+
+        dialog --backtitle "$BACKTITLE" --title "No disk available" \
+               --no-collapse --cr-wrap \
+               --msgbox "No eligible disk was found.\n\nSkipped:\n$skipped" 18 "$DISK_BOX_W"
+
+        return 1
+
+    fi
+
+    local count list_h
+    count=$(( ${#DISK_MENU[@]} / 2 ))
+    list_h=$(( count > 10 ? 10 : count ))
+
+    TARGET_DISK=$(dialog --backtitle "$BACKTITLE" --title "Select target disk" \
+        --no-collapse --cancel-label "Exit" \
+        --menu "\nALL DATA on the selected disk will be erased.\n( ! = warning )" \
+        $(( list_h + 9 )) "$DISK_BOX_W" "$list_h" "${DISK_MENU[@]}" 2>&1 >/dev/tty) || return 1
+    [ -n "$TARGET_DISK" ]
 
 }
 
@@ -939,8 +1398,7 @@ dialog --backtitle "$BACKTITLE" \
 # ------------------------------------------------------------------------------
 # DISK DETECTION
 # Identifies the current root partition to exclude it from target selection.
-# Only eMMC devices (mmcblk*) are considered as installation targets.
-# Boot and RPMB partitions are filtered out.
+# The disk menu is built by select_target_disk (functions above), which skips this disk.
 # ------------------------------------------------------------------------------
 ROOT_PART=$(findmnt / -o SOURCE -n)
 log_debug "findmnt returned: '$ROOT_PART'"
@@ -965,96 +1423,34 @@ fi
 log "Current System Root: $ROOT_PART (Disk: $ROOT_DISK)"
 log_state "Root Detection" ROOT_PART ROOT_DISK
 
-INDEX=1
-
-MENU_OPTIONS=()
-
-AVAILABLE_DISKS=()
-
-# Iterate through all mmcblk devices and filter valid targets
+# Every disk that disk_skip_reason accepts is listed (see the functions above) and
+# select_target_disk sets TARGET_DISK. The rejected disks, and why, stay in DISK_SKIPPED so
+# the log can answer "why isn't my disk listed?".
 log_debug "Starting disk enumeration..."
 log_debug "All block devices: $(lsblk -d -n -o NAME | tr '\n' ' ')"
 
-for disk in $(lsblk -d -n -o NAME | grep "mmcblk"); do
+select_target_disk
+SELECT_STATUS=$?
 
-    log_debug "Evaluating disk: $disk"
+log_debug "Disk enumeration complete. Eligible: $(( ${#DISK_MENU[@]} / 2 )) | Skipped: ${#DISK_SKIPPED[@]}"
+log_debug "Menu entries: ${DISK_MENU[*]}"
+log_debug "Skipped disks: ${DISK_SKIPPED[*]:-(none)}"
 
-    # Skip boot partitions and RPMB (Replay Protected Memory Block)
-    if [[ "$disk" == *"boot"* ]] || [[ "$disk" == *"rpmb"* ]]; then
-        log_debug "  -> SKIPPED (boot/rpmb partition)"
-        continue
+if [ "$SELECT_STATUS" -ne 0 ]; then
+
+    # An empty menu means nothing was eligible (select_target_disk already told the user why)
+    if [ "${#DISK_MENU[@]}" -eq 0 ]; then
+        log_error "No eligible disk found for installation."
+        exit 1
     fi
 
-    # Skip the disk containing the currently running system
-    if [[ "$disk" == "$ROOT_DISK" ]]; then
-        log_debug "  -> SKIPPED (contains running system)"
-        continue
-    fi
-
-    local_disk_size=$(lsblk -b -n -o SIZE "/dev/$disk" 2>/dev/null | head -n1)
-    log_debug "  -> ACCEPTED: /dev/$disk (Size: ${local_disk_size:-unknown} bytes)"
-
-    disk_info="/dev/$disk"
-
-    if [[ "$local_disk_size" =~ ^[0-9]+$ ]]; then
-        disk_info+="  $(numfmt --to=iec-i --suffix=B --round=nearest --format=%.1f "$local_disk_size")"
-    fi
-
-    # MMC = eMMC, SD = SD card: helps tell the internal eMMC from an SD card in the slot
-    disk_type=$(cat "/sys/block/$disk/device/type" 2>/dev/null)
-
-    if [ -n "$disk_type" ]; then
-        disk_info+="  [$disk_type]"
-    fi
-
-    MENU_OPTIONS+=("$INDEX" "$disk_info")
-
-    AVAILABLE_DISKS+=("/dev/$disk")
-
-    ((INDEX++))
-
-done
-
-log_debug "Disk enumeration complete. Found ${#AVAILABLE_DISKS[@]} candidate(s)."
-
-if [ ${#AVAILABLE_DISKS[@]} -eq 0 ]; then
-
-    log "ERROR: No available eMMC disks found for installation."
-
-    dialog --backtitle "$BACKTITLE" \
-        --title "Error" \
-        --ok-label "OK" \
-        --msgbox "\nNo available eMMC disks found for installation.\n\nThe installer will now exit." 10 50
-
-    exit 1
-
-fi
-
-log "Available eMMC candidates: ${AVAILABLE_DISKS[*]}"
-
-CHOICE_INDEX=$(dialog --clear \
-    --backtitle "$BACKTITLE" \
-    --title "Select Target eMMC Disk" \
-    --ok-label "Select" \
-    --cancel-label "Exit" \
-    --menu "\nSelect the target eMMC disk for ARMBIAN installation:\n" \
-    15 70 5 \
-    "${MENU_OPTIONS[@]}" \
-    2>&1 >/dev/tty)
-
-EXIT_CODE=$?
-log_debug "Dialog exit code: $EXIT_CODE, CHOICE_INDEX: '$CHOICE_INDEX'"
-if [ $EXIT_CODE -ne 0 ]; then
     log "Installation cancelled by user during disk selection."
     exit 0
-fi
 
-REAL_INDEX=$((CHOICE_INDEX - 1))
-TARGET_DISK="${AVAILABLE_DISKS[$REAL_INDEX]}"
+fi
 
 log "User selected target: $TARGET_DISK"
 log_var TARGET_DISK
-log_var REAL_INDEX
 log_debug "Target disk details:"
 fdisk -l "$TARGET_DISK" >> "$TEMP_LOG" 2>&1
 
@@ -1326,7 +1722,7 @@ WIPE_STATUS_FILE=$(mktemp /tmp/armbian-wipe-status.XXXXXX)
 ) 2>&1 | dialog \
         --backtitle "$BACKTITLE" \
         --title "Wait" \
-        --gauge "\nWiping entire eMMC ($TARGET_DISK)...\n\nThis may take a while. Please wait." 10 70 0
+        --gauge "\nWiping entire disk ($TARGET_DISK)...\n\nThis may take a while. Please wait." 10 70 0
 
 read -r WIPE_EXIT_READER WIPE_EXIT_PV WIPE_EXIT_WRITER < "$WIPE_STATUS_FILE"
 rm -f "$WIPE_STATUS_FILE"
@@ -2215,7 +2611,7 @@ dialog --colors \
        --title "Installation Complete" \
        --yes-label "Power Off" \
        --no-label "Exit to Shell" \
-       --yesno "\n\Z2\ZbARMBIAN INSTALLATION COMPLETED SUCCESSFULLY!\Zn\n\nThe system has been installed to the internal eMMC.\nYou can now remove the USB Drive / SD Card.\n$DIALOG_NOTICE\nWould you like to power off the device now?" \
+       --yesno "\n\Z2\ZbARMBIAN INSTALLATION COMPLETED SUCCESSFULLY!\Zn\n\nThe system has been installed to $TARGET_DISK.\nYou can now remove the USB Drive / SD Card.\n$DIALOG_NOTICE\nWould you like to power off the device now?" \
        22 75
 
 EXIT_CODE=$?
@@ -2245,6 +2641,8 @@ else
 
     EXIT_NOTE=$'Exiting to shell.\nRemember to reboot or poweroff manually before removing the media.'
 
-    [ -n "$PLAIN_NOTICE" ] && EXIT_NOTE+=$'\n\n'"${PLAIN_NOTICE%$'\n\n'}"
+    if [ -n "$PLAIN_NOTICE" ]; then
+        EXIT_NOTE+=$'\n\n'"${PLAIN_NOTICE%$'\n\n'}"
+    fi
 
 fi
