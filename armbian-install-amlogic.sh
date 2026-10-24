@@ -1169,7 +1169,7 @@ build_disk_menu() {   # fills DISK_MENU=(tag item ...), DISK_SKIPPED=(...), DISK
         DISK_MENU+=("$dev" "$line")
 
     done < <(lsblk -dnpo NAME,TYPE 2>/dev/null | awk '$2=="disk"{print $1}')
-    
+
 }
 
 # ------------------------------------------------------------------------------
@@ -1221,6 +1221,382 @@ select_target_disk() {   # sets TARGET_DISK; returns 1 if cancelled or nothing t
         --menu "\nALL DATA on the selected disk will be erased.\n( ! = warning )" \
         $(( list_h + 9 )) "$DISK_BOX_W" "$list_h" "${DISK_MENU[@]}" 2>&1 >/dev/tty) || return 1
     [ -n "$TARGET_DISK" ]
+
+}
+
+# ------------------------------------------------------------------------------
+# WIPE MODES
+# The user picks the mode BEFORE the critical warning (choose_wipe_mode), so nothing touches the
+# disk before the confirmation and the installation afterwards only shows progress.
+# - Auto (recommended):
+#     1. blkdiscard -z (hardware zeroing) over the whole disk when the disk advertises it, or a
+#        plain blkdiscard (discard) when only that is advertised. Both are checked by reading
+#        windows back: the exit code alone proved nothing once.
+#     2. Otherwise, or when that fails: dd over the start and the end of the disk, timed. The
+#        rest of the disk is wiped too only when the measured speed says it takes up to
+#        WIPE_MAX_SECONDS (a disk of up to WIPE_FULL_LIMIT_BYTES is always wiped completely).
+# - Full: the same fast methods over the whole disk, falling back to dd over the whole disk.
+# - Partial: the same fast methods only over the start (at least WIPE_HEAD_MIN_BYTES, and always
+#   up to the first partition) and over the end (WIPE_TAIL_BYTES) of the disk, falling back to
+#   dd on them. The old data in the rest of the disk is NOT erased.
+# ------------------------------------------------------------------------------
+WIPE_HEAD_MIN_BYTES=$(( 1024 * 1024 * 1024 ))
+WIPE_TAIL_BYTES=$(( 500 * 1024 * 1024 ))
+WIPE_FULL_LIMIT_BYTES=$(( 2 * 1024 * 1024 * 1024 ))
+WIPE_MAX_SECONDS=600
+WIPE_CHUNK_BYTES=$(( 256 * 1024 * 1024 ))
+WIPE_WINDOW_BYTES=$(( 16 * 1024 * 1024 ))
+
+# Prints how many bytes the wipe zeroes at the start of the disk
+wipe_head_bytes() {
+
+    local first_partition_bytes=$(( OFFSET_START * 512 ))
+
+    if [ "$first_partition_bytes" -gt "$WIPE_HEAD_MIN_BYTES" ]; then
+        echo "$first_partition_bytes"
+    else
+        echo "$WIPE_HEAD_MIN_BYTES"
+    fi
+
+}
+
+# Prints the fast wipe method the disk advertises: zeroout (hardware zeroing, blkdiscard -z),
+# discard (plain blkdiscard) or none. blkdiscard has no other mode that zeroes: -s is a secure discard.
+# Arguments: $1 - disk device.
+wipe_fast_method() {
+
+    local name="${1##*/}"
+    local write_zeroes
+    local discard
+
+    if ! command -v blkdiscard &>/dev/null; then
+        echo "none"
+        return
+    fi
+
+    write_zeroes=$(cat "$SYSFS/block/$name/queue/write_zeroes_max_bytes" 2>/dev/null)
+    discard=$(cat "$SYSFS/block/$name/queue/discard_max_bytes" 2>/dev/null)
+
+    if [ "${write_zeroes:-0}" -gt 0 ]; then
+        echo "zeroout"
+    elif [ "${discard:-0}" -gt 0 ]; then
+        echo "discard"
+    else
+        echo "none"
+    fi
+
+}
+
+# Formats seconds as "N s" or "N min" (rounded up).
+# Arguments: $1 - seconds.
+format_duration() {
+
+    if [ "$1" -lt 60 ]; then
+        echo "$1 s"
+    else
+        echo "$(( ($1 + 59) / 60 )) min"
+    fi
+
+}
+
+# Formats bytes as "N GiB" when they are a whole number of GiB, and as "N MiB" otherwise.
+# Arguments: $1 - bytes.
+format_size() {
+
+    if [ $(( $1 % 1073741824 )) -eq 0 ]; then
+        echo "$(( $1 / 1073741824 )) GiB"
+    else
+        echo "$(( $1 / 1048576 )) MiB"
+    fi
+
+}
+
+# Succeeds when the rest of the disk can be wiped by dd: the disk is small or the wipe is fast enough.
+# Arguments: $1 - disk size in bytes, $2 - estimated seconds.
+wipe_full_dd_ok() {
+
+    [ "$1" -le "$WIPE_FULL_LIMIT_BYTES" ] || [ "$2" -le "$WIPE_MAX_SECONDS" ]
+
+}
+
+# Asks which wipe mode to use. Auto comes pre-selected (Enter), and A, F and P are shortcuts.
+# Sets WIPE_FAST (zeroout|discard|none), WIPE_MODE (auto|full|partial) and WIPE_PLAN (the text
+# shown in the critical warning). ESC cancels the installation.
+choose_wipe_mode() {
+
+    local fast_text
+    local choice
+
+    WIPE_FAST=$(wipe_fast_method "$TARGET_DISK")
+
+    case "$WIPE_FAST" in
+        zeroout) fast_text="hardware zeroing (seconds)" ;;
+        discard) fast_text="discard (seconds)" ;;
+        *)       fast_text="not available (plain writes only)" ;;
+    esac
+
+    dialog --colors \
+           --backtitle "$BACKTITLE" \
+           --title "Wipe mode" \
+           --yes-label "Auto" \
+           --extra-button --extra-label "Full" \
+           --no-label "Partial" \
+           --yesno "\nHow should $TARGET_DISK be wiped before the installation?\nFast erase on this disk: $fast_text\n\n\ZbAuto (recommended)\Zn\n  Fast erase when the disk supports it. Otherwise it wipes the start and the end of the disk, measures the speed and wipes the rest only if that takes up to $(format_duration "$WIPE_MAX_SECONDS").\n\n\ZbFull\Zn\n  Erases the whole disk: fast when supported, otherwise zeroes every byte (slow on big disks).\n\n\ZbPartial\Zn\n  Erases only the first $(format_size "$(wipe_head_bytes)") and the last $(format_size "$WIPE_TAIL_BYTES"). Quick, but the old data in the rest of the disk is NOT erased." 25 75
+    choice=$?
+
+    # Exit status: Auto (Yes) 0, Partial (No) 1, Full (Extra) 3, ESC 255
+    case "$choice" in
+        0) WIPE_MODE="auto";    WIPE_PLAN="auto (fast erase if the disk supports it)" ;;
+        3) WIPE_MODE="full";    WIPE_PLAN="full (the whole disk)" ;;
+        1) WIPE_MODE="partial"; WIPE_PLAN="partial (start and end only; old data elsewhere is NOT erased)" ;;
+        *) log "Installation cancelled by user at the wipe mode dialog."; exit 0 ;;
+    esac
+
+    log "Wipe mode: $WIPE_MODE (fast method: $WIPE_FAST)"
+
+}
+
+# Zeroes LENGTH bytes at OFFSET with dd, showing a gauge.
+# Arguments: $1 - offset (bytes), $2 - length (bytes), $3 - text of the gauge.
+# Returns 0 when every stage of the pipeline succeeded.
+wipe_dd_range() {
+
+    local offset="$1"
+    local length="$2"
+    local text="$3"
+    local reader
+    local counter
+    local writer
+
+    WIPE_STATUS_FILE=$(mktemp /tmp/armbian-wipe-status.XXXXXX)
+
+    (
+        dd if=/dev/zero bs=1M count="$length" iflag=count_bytes status=none | \
+        pv -n -s "$length" | \
+        dd of="$TARGET_DISK" bs=1M seek="$offset" iflag=fullblock oflag=direct,seek_bytes conv=fsync,nocreat status=none 2>>"$TEMP_LOG"
+        echo "${PIPESTATUS[*]}" > "$WIPE_STATUS_FILE"
+    ) 2>&1 | dialog \
+            --backtitle "$BACKTITLE" \
+            --title "Wait" \
+            --gauge "$text" 15 70 0
+
+    read -r reader counter writer < "$WIPE_STATUS_FILE"
+    rm -f "$WIPE_STATUS_FILE"
+    WIPE_STATUS_FILE=""
+
+    log_debug "Wipe exit codes at offset $offset (zero reader | pv | writer): ${reader:-?} ${counter:-?} ${writer:-?}"
+
+    [ "$reader" = "0" ] && [ "$counter" = "0" ] && [ "$writer" = "0" ]
+
+}
+
+# Zeroes the start and the end of the disk (WIPE_BORDERS), one gauge for each (a disk that fits in
+# the borders has a single range).
+# Arguments: $1 - text of the gauge.
+wipe_dd_borders() {
+
+    local text="$1"
+    local parts=$(( ${#WIPE_BORDERS[@]} / 2 ))
+    local part=1
+    local step=""
+    local i
+
+    for (( i = 0; i < ${#WIPE_BORDERS[@]}; i += 2 )); do
+
+        if [ "$parts" -gt 1 ]; then
+            step="\n\nStep $part of $parts."
+        fi
+
+        wipe_dd_range "${WIPE_BORDERS[i]}" "${WIPE_BORDERS[i+1]}" "$text$step Please wait." || return 1
+
+        part=$(( part + 1 ))
+
+    done
+
+}
+
+# Wipes ranges of TARGET_DISK with blkdiscard in chunks, showing ONE gauge for all of them. Uses -z
+# (hardware zeroing) when WIPE_FAST is zeroout and a plain discard otherwise. The chunks have the
+# size that never gave erase timeouts on SD cards (one discard of a whole 32 GB card did, once,
+# with exit 0), and the exit code of each chunk is checked.
+# Arguments: $1 - text of the gauge, then pairs "offset length" (bytes).
+# Returns 0 when every chunk succeeded.
+wipe_fast_ranges() {
+
+    local text="$1"
+    shift
+
+    local -a ranges=("$@")
+    local options=""
+    local total=0
+    local written=0
+    local offset
+    local end
+    local chunk
+    local i
+    local result
+
+    [ "$WIPE_FAST" = "zeroout" ] && options="-z"
+
+    for (( i = 1; i < ${#ranges[@]}; i += 2 )); do
+        total=$(( total + ranges[i] ))
+    done
+
+    WIPE_STATUS_FILE=$(mktemp /tmp/armbian-wipe-status.XXXXXX)
+
+    (
+        for (( i = 0; i < ${#ranges[@]}; i += 2 )); do
+
+            offset="${ranges[i]}"
+            end=$(( offset + ranges[i+1] ))
+
+            while [ "$offset" -lt "$end" ]; do
+
+                chunk=$(( end - offset ))
+                [ "$chunk" -gt "$WIPE_CHUNK_BYTES" ] && chunk="$WIPE_CHUNK_BYTES"
+
+                # -f: on a terminal blkdiscard refuses (exit 1) a device that holds a filesystem or a partition
+                # table, and wiping it is the whole point (the user already confirmed). Without a terminal it
+                # only warns, which is why tests outside a terminal never showed this. -f also turns off its
+                # exclusive-open check, so it would discard a mounted device: ensure_target_unmounted is what
+                # guards that.
+                # shellcheck disable=SC2086
+                if ! blkdiscard -f $options -o "$offset" -l "$chunk" "$TARGET_DISK" >> "$TEMP_LOG" 2>&1; then
+                    echo "failed at offset $offset" > "$WIPE_STATUS_FILE"
+                    exit 1
+                fi
+
+                offset=$(( offset + chunk ))
+                written=$(( written + chunk ))
+                echo $(( written * 100 / total ))
+
+            done
+
+        done
+
+        echo "0" > "$WIPE_STATUS_FILE"
+    ) | dialog \
+            --backtitle "$BACKTITLE" \
+            --title "Wait" \
+            --gauge "$text" 15 70 0
+
+    result=$(cat "$WIPE_STATUS_FILE")
+    rm -f "$WIPE_STATUS_FILE"
+    WIPE_STATUS_FILE=""
+
+    if [ "$result" != "0" ]; then
+        log_warn "blkdiscard failed ($result): its message is in the log lines just above."
+    else
+        log_debug "Fast wipe result: $result"
+    fi
+
+    [ "$result" = "0" ]
+
+}
+
+# Succeeds when WIPE_WINDOW_BYTES at OFFSET read back as a uniform fill of 0x00 or 0xFF (an erased
+# flash cell reads as either one, depending on the device). Anything else, such as old data, fails.
+# Arguments: $1 - offset (bytes).
+wipe_window_is_erased() {
+
+    if dd if="$TARGET_DISK" bs=1M skip="$1" iflag=direct,skip_bytes,count_bytes count="$WIPE_WINDOW_BYTES" status=none 2>>"$TEMP_LOG" \
+       | cmp -s -n "$WIPE_WINDOW_BYTES" - /dev/zero; then
+        return 0
+    fi
+
+    dd if="$TARGET_DISK" bs=1M skip="$1" iflag=direct,skip_bytes,count_bytes count="$WIPE_WINDOW_BYTES" status=none 2>>"$TEMP_LOG" \
+        | cmp -s -n "$WIPE_WINDOW_BYTES" - <(tr '\0' '\377' < /dev/zero | head -c "$WIPE_WINDOW_BYTES")
+
+}
+
+# Checks that windows spread over a range (the first and the last included) are erased.
+# Arguments: $1 - offset, $2 - length, $3 - number of windows (at least 2).
+wipe_verify() {
+
+    local start="$1"
+    local length="$2"
+    local count="$3"
+    local i
+    local offset
+
+    for (( i = 0; i < count; i++ )); do
+
+        offset=$(( start + (length - WIPE_WINDOW_BYTES) * i / (count - 1) / 512 * 512 ))
+
+        if ! wipe_window_is_erased "$offset"; then
+            log_warn "Wipe check failed: the window at byte $offset is not erased."
+            return 1
+        fi
+
+    done
+
+}
+
+# Checks every range: 8 windows in total, split evenly among the ranges. The exit code of blkdiscard
+# alone proves nothing: it returned 0 while the kernel logged erase errors.
+# Arguments: pairs "offset length" (bytes).
+wipe_verify_ranges() {
+
+    local count=$(( 8 / ($# / 2) ))
+
+    while [ "$#" -gt 0 ]; do
+
+        wipe_verify "$1" "$2" "$count" || return 1
+        shift 2
+
+    done
+
+    log_debug "Wipe check passed: windows of $(( WIPE_WINDOW_BYTES / 1048576 )) MiB read back as erased."
+
+}
+
+# Fast method plus read-back check.
+# Arguments: $1 - text of the gauge, then pairs "offset length" (bytes).
+wipe_fast_path() {
+
+    wipe_fast_ranges "$@" && wipe_verify_ranges "${@:2}"
+
+}
+
+# The dd part of the auto mode. Wipes the start and the end of the disk (WIPE_BORDERS) and uses that
+# to measure the write speed. The rest of the disk is wiped too, with another gauge, only when it
+# takes up to WIPE_MAX_SECONDS at that speed (a disk of up to WIPE_FULL_LIMIT_BYTES always is).
+# Uses WIPE_SIZE, WIPE_HEAD and WIPE_BORDERS. Sets WIPE_RESULT (full|partial); returns 1 on a write failure.
+wipe_dd_auto() {
+
+    local rest_offset="$WIPE_HEAD"
+    local rest_bytes=$(( WIPE_SIZE - WIPE_HEAD - WIPE_TAIL_BYTES ))
+    local started
+    local elapsed
+    local rate
+    local rest_seconds
+
+    # A disk that is not larger than the borders is simply wiped completely
+    if [ "${#WIPE_BORDERS[@]}" -eq 2 ]; then
+        wipe_dd_range 0 "$WIPE_SIZE" "\nWiping the disk ($TARGET_DISK)...\n\nThis may take a while. Please wait." && WIPE_RESULT="full"
+        return
+    fi
+
+    started=$(date +%s.%N)
+
+    wipe_dd_borders "\nWiping the start and the end of the disk ($TARGET_DISK)...\n\nThe speed measured here decides if the rest is wiped too." || return 1
+
+    elapsed=$(awk -v a="$started" -v b="$(date +%s.%N)" 'BEGIN { printf "%.3f", b - a }')
+    rate=$(awk -v bytes=$(( WIPE_HEAD + WIPE_TAIL_BYTES )) -v t="$elapsed" 'BEGIN { if (t < 0.001) t = 0.001; r = bytes / t; printf "%d", (r < 1 ? 1 : r) }')
+    rest_seconds=$(( rest_bytes / rate ))
+
+    log "Wipe speed measured on the start and the end of the disk: $(( rate / 1000000 )) MB/s (the rest would take about $(format_duration "$rest_seconds"))."
+
+    if wipe_full_dd_ok "$WIPE_SIZE" "$rest_seconds"; then
+
+        wipe_dd_range "$rest_offset" "$rest_bytes" "\nWiping the rest of the disk ($TARGET_DISK), about $(format_duration "$rest_seconds")...\n\nPlease wait." && WIPE_RESULT="full"
+
+    else
+
+        log "The rest of the disk would take too long: only the start and the end were wiped."
+        WIPE_RESULT="partial"
+
+    fi
 
 }
 
@@ -1669,12 +2045,14 @@ validate_layout || exit 1
 check_space_requirements || exit 1
 ensure_target_unmounted || exit 1
 
+choose_wipe_mode
+
 dialog --colors \
        --backtitle "$BACKTITLE" \
        --title "\Z1\Zb!!! CRITICAL WARNING !!!\Zn" \
        --yes-label "Continue" \
        --no-label "Exit" \
-       --yesno "\nTarget Device: \Z1\Zb$TARGET_DISK\Zn\n\nThis operation will \Z1\ZbERASE ALL DATA\Zn on the selected storage.\nThe partition table will be overwritten.\n\nThis action is \Z1\ZbIRREVERSIBLE\Zn.\n\nAre you absolutely sure you want to proceed?" 15 60
+       --yesno "\nTarget Device: \Z1\Zb$TARGET_DISK\Zn\n\nThis operation will \Z1\ZbERASE ALL DATA\Zn on the selected storage.\nThe partition table will be overwritten.\n\nThis action is \Z1\ZbIRREVERSIBLE\Zn.\n\nWipe: \Zb$WIPE_PLAN\Zn\n\nAre you absolutely sure you want to proceed?" 18 70
 
 EXIT_CODE=$?
 if [ $EXIT_CODE -ne 0 ]; then
@@ -1697,41 +2075,84 @@ log_debug "Pre-wipe disk state:"
 log_debug "  Partitions: $(lsblk -n -o NAME "$TARGET_DISK" | tr '\n' ' ')"
 log_debug "  Partition table type: $(blkid -o value -s PTTYPE "$TARGET_DISK" 2>/dev/null || echo 'none/unknown')"
 
-log "Wiping entire disk $TARGET_DISK with zeros..."
-log_debug "Wipe command: dd if=/dev/zero bs=1M count=$DISK_SIZE iflag=count_bytes | pv | dd of=$TARGET_DISK bs=1M iflag=fullblock oflag=direct conv=fsync"
-
 # ------------------------------------------------------------------------------
-# DISK WIPE
-# Writes zeros to the entire disk to ensure clean state.
-# Uses dd piped through pv for progress indication.
-# oflag=direct bypasses cache for reliable writes to eMMC.
-# conv=fsync flushes the device write cache at the end (a flush error shows up in the writer exit status).
-#
-# The reader is limited to DISK_SIZE bytes (iflag=count_bytes), so the pipeline ends on its
-# own and dd handles the last partial block. Without a limit the writer only stops when it
-# hits the end of the device (ENOSPC), and a successful wipe would look exactly like a failed one.
+# DISK WIPE (mode chosen by choose_wipe_mode before the critical warning)
+# The fast methods (blkdiscard) come first when the disk advertises them; dd is the fallback and
+# the only method on the other disks. See "WIPE MODES" above for what each mode does.
+# dd writes zeros with oflag=direct (bypasses the cache for reliable writes) and conv=fsync
+# (flushes the device write cache at the end; a flush error shows up in the writer exit status).
+# The reader is limited to the length (iflag=count_bytes), so the pipeline ends on its own and
+# dd handles the last partial block. Without a limit the writer only stops when it hits the end
+# of the device (ENOSPC), and a successful wipe would look exactly like a failed one.
 # The exit status of each stage is saved to a file because the pipeline ends in dialog.
 # ------------------------------------------------------------------------------
-WIPE_STATUS_FILE=$(mktemp /tmp/armbian-wipe-status.XXXXXX)
+WIPE_SIZE="$DISK_SIZE"
+WIPE_HEAD=$(wipe_head_bytes)
+WIPE_RESULT=""
+WIPE_START=$(date +%s)
 
-(
-    dd if=/dev/zero bs=1M count="$DISK_SIZE" iflag=count_bytes status=none | \
-    pv -n -s "$DISK_SIZE" | \
-    dd of="$TARGET_DISK" bs=1M iflag=fullblock oflag=direct conv=fsync status=none 2>>"$TEMP_LOG"
-    echo "${PIPESTATUS[*]}" > "$WIPE_STATUS_FILE"
-) 2>&1 | dialog \
-        --backtitle "$BACKTITLE" \
-        --title "Wait" \
-        --gauge "\nWiping entire disk ($TARGET_DISK)...\n\nThis may take a while. Please wait." 10 70 0
+# The start and the end of the disk, or the whole disk when it is not larger than both together
+if [ "$WIPE_SIZE" -le $(( WIPE_HEAD + WIPE_TAIL_BYTES )) ]; then
+    WIPE_BORDERS=(0 "$WIPE_SIZE")
+else
+    WIPE_BORDERS=(0 "$WIPE_HEAD" $(( WIPE_SIZE - WIPE_TAIL_BYTES )) "$WIPE_TAIL_BYTES")
+fi
 
-read -r WIPE_EXIT_READER WIPE_EXIT_PV WIPE_EXIT_WRITER < "$WIPE_STATUS_FILE"
-rm -f "$WIPE_STATUS_FILE"
+# What the fast methods cover, and how the result is called when they succeed
+if [ "$WIPE_MODE" = "partial" ]; then
+    WIPE_RANGES=("${WIPE_BORDERS[@]}")
+    WIPE_DONE="partial"
+else
+    WIPE_RANGES=(0 "$WIPE_SIZE")
+    WIPE_DONE="full"
+fi
 
-log_debug "Wipe exit codes (zero reader | pv | writer): ${WIPE_EXIT_READER:-?} ${WIPE_EXIT_PV:-?} ${WIPE_EXIT_WRITER:-?}"
+# A partial wipe of a disk that fits in the borders is a full wipe
+[ "${#WIPE_BORDERS[@]}" -eq 2 ] && WIPE_DONE="full"
 
-if [ "$WIPE_EXIT_READER" != "0" ] || [ "$WIPE_EXIT_PV" != "0" ] || [ "$WIPE_EXIT_WRITER" != "0" ]; then
+if [ "$WIPE_FAST" != "none" ]; then
 
-    log_error "Disk wipe failed on $TARGET_DISK (reader: ${WIPE_EXIT_READER:-?}, pv: ${WIPE_EXIT_PV:-?}, writer: ${WIPE_EXIT_WRITER:-?})."
+    log "Wiping $TARGET_DISK with $WIPE_FAST (mode: $WIPE_MODE)..."
+
+    if wipe_fast_path "\nWiping $TARGET_DISK ($WIPE_FAST)...\n\nPlease wait." "${WIPE_RANGES[@]}"; then
+
+        WIPE_RESULT="$WIPE_DONE"
+
+    else
+
+        log_warn "The fast wipe failed or could not be verified: using dd instead."
+
+    fi
+
+fi
+
+if [ -z "$WIPE_RESULT" ]; then
+
+    log "Wiping $TARGET_DISK with zeros (dd, mode: $WIPE_MODE)..."
+
+    case "$WIPE_MODE" in
+
+        auto)
+            wipe_dd_auto
+            ;;
+
+        full)
+            wipe_dd_range 0 "$WIPE_SIZE" "\nWiping entire disk ($TARGET_DISK)...\n\nThis may take a while. Please wait." \
+                && WIPE_RESULT="full"
+            ;;
+
+        partial)
+            wipe_dd_borders "\nWiping the start and the end of the disk ($TARGET_DISK)..." \
+                && WIPE_RESULT="$WIPE_DONE"
+            ;;
+
+    esac
+
+fi
+
+if [ -z "$WIPE_RESULT" ]; then
+
+    log_error "Disk wipe failed on $TARGET_DISK."
 
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
@@ -1741,6 +2162,8 @@ if [ "$WIPE_EXIT_READER" != "0" ] || [ "$WIPE_EXIT_PV" != "0" ] || [ "$WIPE_EXIT
     exit 1
 
 fi
+
+log "Wipe result: $WIPE_RESULT, in $(( $(date +%s) - WIPE_START )) s."
 
 log "Disk wipe completed."
 log_debug "Post-wipe verification:"
@@ -1764,7 +2187,7 @@ if [ "$ENV_INJECTION" == "true" ]; then
     log_debug "ENV_OFFSET: $ENV_OFFSET sectors"
     log_debug "ENV_OFFSET in bytes: $((ENV_OFFSET * 512))"
     log_debug "ENV_FILE size: $(stat -c%s "$ENV_FILE") bytes"
-    log_debug "DD command: dd if=$ENV_FILE of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc"
+    log_debug "DD command: dd if=$ENV_FILE of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc,nocreat"
 
     dialog \
         --backtitle "$BACKTITLE" \
@@ -1775,9 +2198,9 @@ if [ "$ENV_INJECTION" == "true" ]; then
     if [[ "$ENV_FILE" == *.gz ]]; then
 
         log_debug "ENV_FILE is gzip compressed, decompressing on-the-fly via $GZ"
-        log_debug "$GZ command: $GZ -dc $ENV_FILE | dd of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc"
+        log_debug "$GZ command: $GZ -dc $ENV_FILE | dd of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc,nocreat"
 
-        "$GZ" -dc "$ENV_FILE" 2>>"$TEMP_LOG" | dd of="$TARGET_DISK" bs=512 seek="$ENV_OFFSET" conv=notrunc >> "$TEMP_LOG" 2>&1
+        "$GZ" -dc "$ENV_FILE" 2>>"$TEMP_LOG" | dd of="$TARGET_DISK" bs=512 seek="$ENV_OFFSET" conv=notrunc,nocreat >> "$TEMP_LOG" 2>&1
         INJECT_PIPE_STATUS=("${PIPESTATUS[@]}")
 
         log_debug "Injection pipeline exit codes ($GZ | dd): ${INJECT_PIPE_STATUS[0]} ${INJECT_PIPE_STATUS[1]}"
@@ -1788,9 +2211,9 @@ if [ "$ENV_INJECTION" == "true" ]; then
 
     else
 
-        log_debug "DD command: dd if=$ENV_FILE of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc"
+        log_debug "DD command: dd if=$ENV_FILE of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc,nocreat"
 
-        dd if="$ENV_FILE" of="$TARGET_DISK" bs=512 seek="$ENV_OFFSET" conv=notrunc >> "$TEMP_LOG" 2>&1
+        dd if="$ENV_FILE" of="$TARGET_DISK" bs=512 seek="$ENV_OFFSET" conv=notrunc,nocreat >> "$TEMP_LOG" 2>&1
         DD_EXIT_CODE=$?
 
     fi
@@ -1950,6 +2373,11 @@ log_header "PHASE 2: FORMATTING"
 dialog --backtitle "$BACKTITLE" \
     --title "Wait" \
     --infobox "\nFormatting partitions on $TARGET_DISK..." 5 55
+
+# Old filesystem signatures inside the new partitions (a partial wipe leaves them) would confuse
+# blkid; fdisk only reports them
+log "Removing old signatures from the new partitions..."
+wipefs -a "$TARGET_BOOT" "$TARGET_ROOT" >> "$TEMP_LOG" 2>&1 || log_warn "wipefs failed on the new partitions (see the log)."
 
 log "Formatting BOOT (vfat)..."
 log_debug "mkfs.vfat command: mkfs.vfat -F 32 -n BOOT $TARGET_BOOT"
@@ -2563,6 +2991,7 @@ log "Partition Offset: $OFFSET_START sectors"
 log "Environment Injection: $ENV_INJECTION"
 log "SSH Host Keys: $SSH_RESET_STATUS"
 log "Machine ID Reset: $MACHINE_ID_RESET_STATUS"
+log "Disk Wipe: $WIPE_RESULT"
 log_debug "Installation end time: $(date '+%Y-%m-%d %H:%M:%S')"
 log_debug "Log file location: $TEMP_LOG"
 
@@ -2603,6 +3032,13 @@ else
 
     DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the machine ID was NOT reset: the box keeps the ID of the source. After the first boot, on the box, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n"
     PLAIN_NOTICE+=$'WARNING: the machine ID was NOT reset: the box keeps the ID of the source.\nAfter the first boot, on the box, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n\n'
+
+fi
+
+if [ "$WIPE_RESULT" = "partial" ]; then
+
+    DIALOG_NOTICE+="\n\Z1\ZbPartial wipe:\Zn the old data outside the start and the end of the disk was NOT erased.\n"
+    PLAIN_NOTICE+=$'Partial wipe: the old data outside the start and the end of the disk was NOT erased.\n\n'
 
 fi
 
