@@ -209,7 +209,7 @@ CHECK_DST_DIR="${CHECK_DIR}/dst"     # empty dummy destination for rsync --dry-r
 #   /boot/* is excluded: the new fstab mounts the BOOT partition over /boot, so anything under
 #   /boot on the ROOT partition would be hidden dead weight (the /boot directory is still created).
 # ROOT also leaves out: the journal directory (named after the old machine ID), the logs of the
-#   installer (/var/log/armbian-install-amlogic), the .deb files in the apt cache (what apt-get clean
+#   installer (/var/lib/armbian-install-amlogic), the .deb files in the apt cache (what apt-get clean
 #   removes) and crash dumps. Only exact paths with a known purpose: nothing is guessed by file name.
 # No -v: the file list is not needed (rsync errors still name the file) and bloats the log
 #   (about 15 MiB for a desktop-sized rootfs). The real copies add --stats for a summary instead.
@@ -220,7 +220,7 @@ RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --delete
     # logs: the journal directory is named after the old machine ID, and the logs of the installer
     # are kept apart from the installed system
     --exclude='/var/log/journal/*'
-    --exclude='/var/log/armbian-install-amlogic/*'
+    --exclude='/var/lib/armbian-install-amlogic'
     # leftovers of the session on the source
     --exclude='/var/cache/apt/archives/*.deb'
     --exclude='/var/crash/*' --exclude='/var/lib/systemd/coredump/*')
@@ -1675,6 +1675,132 @@ SCRIPT_START=""
 # remove it when the installer is interrupted while the wipe is running.
 WIPE_STATUS_FILE=""
 
+# Permanent copies of the session log. INSTALL_STARTED is set right before the first destructive step:
+# only a session that got there is kept, so cancelling at a dialog does not use up one of the slots.
+# The folder is outside /var/log on purpose: Armbian keeps /var/log in RAM and syncs it to the disk
+# without propagating deletions, which would break the limit of copies.
+INSTALL_STARTED=0
+INSTALL_LOG_DIR="/var/lib/armbian-install-amlogic/logs"
+INSTALL_LOG_KEEP=10
+INSTALL_LOG_SAVED=""
+
+# Set by the final dialog: on_exit issues the power off after the log has been saved
+POWEROFF_REQUESTED=0
+
+# Saves a copy of the session log in INSTALL_LOG_DIR and keeps only the newest INSTALL_LOG_KEEP copies.
+# Only a session that reached the first destructive step is kept (INSTALL_STARTED), so cancelling at
+# a dialog does not use up one of the slots. It is best effort and never changes the exit status.
+# The copy is written under a temporary name, flushed to the disk and compared with the original, and
+# only then renamed: a power cut leaves the whole file or none. The folder belongs to the installer:
+# once the new copy is in place, the old copies beyond the limit are removed, and so is everything
+# else in the folder that is not a regular file with the exact name pattern. Nothing is removed when
+# the copy fails, so a failure never shortens the history. The number in the name grows by one at
+# each copy, because the clock of a box without an RTC is not reliable for ordering.
+# Arguments: $1 - exit status of the installer.
+# Sets INSTALL_LOG_SAVED to the path of the copy; it stays empty when the copy could not be made.
+# Returns 1 when the copy could not be made.
+save_install_log() {
+
+    local status="$1"
+    local result
+    local pattern='^([0-9]{5})-[0-9]{8}-[0-9]{6}-(ok|failed|interrupted)\.log$'
+    local name
+    local entry
+    local number
+    local next=1
+    local final
+    local tmp
+    local i
+    local -a copies=()
+
+    [ "$INSTALL_STARTED" -eq 1 ] || return 0
+
+    # The folder is cleaned out below: refuse to touch anything that is not the folder of this installer
+    case "$INSTALL_LOG_DIR" in
+        */armbian-install-amlogic/logs) ;;
+        *) return 1 ;;
+    esac
+
+    [ -L "$INSTALL_LOG_DIR" ] && return 1
+
+    case "$status" in
+        0)              result="ok" ;;
+        129|130|143)    result="interrupted" ;;
+        *)              result="failed" ;;
+    esac
+
+    (umask 077; mkdir -p "$INSTALL_LOG_DIR" 2>/dev/null) || return 1
+
+    # A temporary file left by an interrupted copy
+    rm -f "$INSTALL_LOG_DIR"/*.tmp
+
+    # The copies that follow the naming pattern, oldest first (the number has a fixed width), and the next number
+    for name in "$INSTALL_LOG_DIR"/*.log; do
+
+        name="${name##*/}"
+
+        if [[ "$name" =~ $pattern ]] && [ -f "$INSTALL_LOG_DIR/$name" ] && [ ! -L "$INSTALL_LOG_DIR/$name" ]; then
+
+            copies+=("$name")
+            number=$(( 10#${BASH_REMATCH[1]} ))
+
+            [ "$number" -ge "$next" ] && next=$(( number + 1 ))
+
+        fi
+
+    done
+
+    [ "$next" -le 99999 ] || return 1
+
+    final="$INSTALL_LOG_DIR/$(printf '%05d' "$next")-$(date '+%Y%m%d-%H%M%S')-$result.log"
+    tmp="$final.tmp"
+
+    # Written before the copy, so that the copy says where it went
+    log "Saving this log to $final."
+
+    # fsync on the copy, then a byte-by-byte comparison with the original
+    if ! ( umask 077; dd if="$TEMP_LOG" of="$tmp" conv=fsync 2>/dev/null ) || ! cmp -s "$TEMP_LOG" "$tmp"; then
+
+        rm -f "$tmp"
+        return 1
+
+    fi
+
+    # The rename is atomic: the final name only ever points to a complete file
+    if ! mv -f "$tmp" "$final"; then
+
+        rm -f "$tmp"
+        return 1
+
+    fi
+
+    sync
+
+    INSTALL_LOG_SAVED="$final"
+
+    # Rotation: the new copy is already in place, so a failure above never shortens the history
+    copies+=("${final##*/}")
+
+    for (( i = 0; i < ${#copies[@]} - INSTALL_LOG_KEEP; i++ )); do
+
+        rm -f "$INSTALL_LOG_DIR/${copies[i]}"
+
+    done
+
+    # Everything else in the folder is not ours: stray files, anything dropped there, hidden entries,
+    # folders and links (a link is removed, never followed; a mounted filesystem is not entered)
+    while IFS= read -r -d '' entry; do
+
+        name="${entry##*/}"
+
+        if ! [[ "$name" =~ $pattern ]] || [ ! -f "$entry" ] || [ -L "$entry" ]; then
+            rm -rf --one-file-system "$entry"
+        fi
+
+    done < <(find "$INSTALL_LOG_DIR" -mindepth 1 -maxdepth 1 -print0)
+
+}
+
 # Restores the terminal and kernel log level, cleans up mounts, and exits with
 # the status that triggered the EXIT, INT, or TERM trap.
 on_exit() {
@@ -1688,6 +1814,11 @@ on_exit() {
         elapsed=$(( $(date +%s) - SCRIPT_START ))
         log "Session ended at $(date '+%d/%m/%Y %H:%M:%S'). Total time: $(format_hms "$elapsed") (exit status $rc)."
     fi
+    
+    # The copy of the log must not be cut short by a Ctrl+C, a dropped SSH session (SIGHUP) or a
+    # SIGTERM: the signals are ignored until the process ends
+    trap '' INT TERM HUP
+    save_install_log "$rc"    
 
     [ -n "$WIPE_STATUS_FILE" ] && rm -f "$WIPE_STATUS_FILE"
 
@@ -1696,6 +1827,18 @@ on_exit() {
     echo "Installation finished or interrupted."
 
     [ -n "$EXIT_NOTE" ] && echo "$EXIT_NOTE"
+
+    # Where the log of this session is
+    if [ -n "$INSTALL_LOG_SAVED" ]; then
+        echo "Log saved to $INSTALL_LOG_SAVED"
+    elif [ "$INSTALL_STARTED" -eq 1 ]; then
+        echo "WARNING: the log could not be saved. The copy in $TEMP_LOG is lost when the system restarts."
+    elif [ "$rc" -ne 0 ]; then
+        echo "Log of this session: $TEMP_LOG (kept until the system restarts)."
+    fi    
+
+    # Last step: the log is already on the disk when the system goes down
+    [ "$POWEROFF_REQUESTED" -eq 1 ] && poweroff
 
     exit "$rc"
 
@@ -2132,6 +2275,9 @@ fi
 
 # The warning dialog may stay open for a while: re-check that nothing was mounted meanwhile
 ensure_target_unmounted || exit 1
+
+# From here on the installer changes the disk: the log of this session is kept (see save_install_log)
+INSTALL_STARTED=1
 
 log_header "PHASE 1: DISK WIPE & PARTITIONING"
 
@@ -2635,7 +2781,7 @@ log "Starting RSYNC for ROOT partition..."
 ROOT_SRC_SIZE=$(df -h "$MNT_SRC_ROOT" --exclude="$MNT_SRC_ROOT/dev" --exclude="$MNT_SRC_ROOT/proc" --exclude="$MNT_SRC_ROOT/sys" --exclude="$MNT_SRC_ROOT/tmp" --exclude="$MNT_SRC_ROOT/run" --exclude="$MNT_SRC_ROOT/mnt" --exclude="$MNT_SRC_ROOT/media" 2>/dev/null | cut -f1)
 log_debug "Source ROOT size (excluding virtual fs): $ROOT_SRC_SIZE"
 log_debug "Target ROOT free space: $(df -h "$MNT_TGT_ROOT" 2>/dev/null | tail -1)"
-log_debug "rsync exclude list: /dev/*, /proc/*, /sys/*, /tmp/*, /run/*, /mnt/*, /media/*, /lost+found, /boot/*, /var/log/journal/*, /var/log/armbian-install-amlogic/*, /var/cache/apt/archives/*.deb, /var/crash/*, /var/lib/systemd/coredump/*"
+log_debug "rsync exclude list: /dev/*, /proc/*, /sys/*, /tmp/*, /run/*, /mnt/*, /media/*, /lost+found, /boot/*, /var/log/journal/*, /var/lib/armbian-install-amlogic, /var/cache/apt/archives/*.deb, /var/crash/*, /var/lib/systemd/coredump/*"
 log_debug "Source ROOT /boot contents (hidden by the BOOT mount, not copied): $(ls -A "$MNT_SRC_ROOT/boot" 2>/dev/null | head -20)"
 log_debug "rsync command: rsync ${RSYNC_ROOT_OPTS[*]} --stats $MNT_SRC_ROOT/ $MNT_TGT_ROOT/"
 
@@ -3163,7 +3309,7 @@ if [ $EXIT_CODE -eq 0 ]; then
     
     sleep 2
     
-    poweroff
+    POWEROFF_REQUESTED=1
 
 else
 
