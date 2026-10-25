@@ -208,12 +208,22 @@ CHECK_DST_DIR="${CHECK_DIR}/dst"     # empty dummy destination for rsync --dry-r
 #   with holes cannot be activated by swapon.
 #   /boot/* is excluded: the new fstab mounts the BOOT partition over /boot, so anything under
 #   /boot on the ROOT partition would be hidden dead weight (the /boot directory is still created).
+# ROOT also leaves out: the journal directory (named after the old machine ID), the logs of the
+#   installer (/var/log/armbian-install-amlogic), the .deb files in the apt cache (what apt-get clean
+#   removes) and crash dumps. Only exact paths with a known purpose: nothing is guessed by file name.
 # No -v: the file list is not needed (rsync errors still name the file) and bloats the log
 #   (about 15 MiB for a desktop-sized rootfs). The real copies add --stats for a summary instead.
 # ------------------------------------------------------------------------------
 RSYNC_BOOT_OPTS=(-rtL --no-owner --no-group --no-perms)
 RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --delete
-    --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found","/boot/*"})
+    --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found","/boot/*"}
+    # logs: the journal directory is named after the old machine ID, and the logs of the installer
+    # are kept apart from the installed system
+    --exclude='/var/log/journal/*'
+    --exclude='/var/log/armbian-install-amlogic/*'
+    # leftovers of the session on the source
+    --exclude='/var/cache/apt/archives/*.deb'
+    --exclude='/var/crash/*' --exclude='/var/lib/systemd/coredump/*')
 
 # ------------------------------------------------------------------------------
 # CLEANUP FUNCTION
@@ -691,7 +701,7 @@ ensure_target_unmounted() {
                    --title "Target disk in use" \
                    --yes-label "Unmount" \
                    --no-label "Exit" \
-                   --yesno "\nThese are mounted or in use on $TARGET_DISK:\n$list\n\nThe disk cannot be repartitioned while it is in use.\nUnmount them now?" 0 0
+                   --yesno "\nThese are mounted or in use on $TARGET_DISK:\n$list\n\nThe disk cannot be repartitioned while it is in use.\nUnmount them now?" 20 70
             
             if [ $? -ne 0 ]; then
                 log "Installation cancelled by user: target disk in use."
@@ -731,7 +741,7 @@ ensure_target_unmounted() {
                        --title "Cannot release $dev" \
                        --yes-label "Retry" \
                        --no-label "Exit" \
-                       --yesno "\nFailed to $what:\n$RELEASE_ERR$holders_text" 0 0
+                       --yesno "\nFailed to $what:\n$RELEASE_ERR$holders_text" 20 70
 
                 if [ $? -ne 0 ]; then
                     log "Installation cancelled by user: could not release $dev."
@@ -1260,6 +1270,16 @@ wipe_head_bytes() {
 
 }
 
+# Succeeds when the installed blkdiscard knows the long option $1. The options used here arrived in
+# different util-linux versions: -z (--zeroout) in 2.29, and -f (--force) in 2.36, together with the
+# refusal to discard a device that holds a filesystem or a partition table.
+# Arguments: $1 - long option, e.g. --force.
+blkdiscard_supports() {
+
+    blkdiscard --help 2>&1 | grep -q -- "$1"
+
+}
+
 # Prints the fast wipe method the disk advertises: zeroout (hardware zeroing, blkdiscard -z),
 # discard (plain blkdiscard) or none. blkdiscard has no other mode that zeroes: -s is a secure discard.
 # Arguments: $1 - disk device.
@@ -1277,7 +1297,8 @@ wipe_fast_method() {
     write_zeroes=$(cat "$SYSFS/block/$name/queue/write_zeroes_max_bytes" 2>/dev/null)
     discard=$(cat "$SYSFS/block/$name/queue/discard_max_bytes" 2>/dev/null)
 
-    if [ "${write_zeroes:-0}" -gt 0 ]; then
+    # zeroout is offered only when blkdiscard supports -z; otherwise a disk that also advertises discard gets a plain discard.
+    if [ "${write_zeroes:-0}" -gt 0 ] && blkdiscard_supports --zeroout; then
         echo "zeroout"
     elif [ "${discard:-0}" -gt 0 ]; then
         echo "discard"
@@ -1443,12 +1464,32 @@ wipe_fast_ranges() {
     local chunk
     local i
     local result
+    local output
+    local status
 
-    [ "$WIPE_FAST" = "zeroout" ] && options="-z"
+    # -f: on a terminal blkdiscard refuses (exit 1) a device that holds a filesystem or a partition
+    # table, and wiping it is the whole point (the user already confirmed). Without a terminal it
+    # only warns, which is why tests outside a terminal never showed this. -f also turns off its
+    # exclusive-open check, so it would discard a mounted device: ensure_target_unmounted is what
+    # guards that. -f and that refusal appeared together in util-linux 2.36: older versions have no -f
+    # (invalid option), so it is only passed when supported. The wipefs further down is the net for
+    # any case where it is not.
+    blkdiscard_supports --force && options="-f"
+    [ "$WIPE_FAST" = "zeroout" ] && options="${options:+$options }-z"
+    log_debug "Fast wipe command, once per chunk of $(format_size "$WIPE_CHUNK_BYTES"): blkdiscard${options:+ $options} -o <offset> -l <chunk> $TARGET_DISK"
 
     for (( i = 1; i < ${#ranges[@]}; i += 2 )); do
         total=$(( total + ranges[i] ))
     done
+
+    # blkdiscard (util-linux >= 2.36) refuses, on a terminal, a device that still holds a signature
+    # (filesystem, RAID, partition table) unless -f is given. Clearing the signatures first leaves the
+    # refusal nothing to complain about, whatever the version or the options. Only signature bytes are
+    # touched, and the wipe was already confirmed. A failure is not fatal: if blkdiscard then refuses,
+    # its exit status sends the wipe to dd.
+    if ! wipefs --all --force "$TARGET_DISK" >> "$TEMP_LOG" 2>&1; then
+        log_warn "wipefs failed on $TARGET_DISK before the fast wipe: blkdiscard may refuse the disk and the wipe will fall back to dd."
+    fi    
 
     WIPE_STATUS_FILE=$(mktemp /tmp/armbian-wipe-status.XXXXXX)
 
@@ -1463,13 +1504,18 @@ wipe_fast_ranges() {
                 chunk=$(( end - offset ))
                 [ "$chunk" -gt "$WIPE_CHUNK_BYTES" ] && chunk="$WIPE_CHUNK_BYTES"
 
-                # -f: on a terminal blkdiscard refuses (exit 1) a device that holds a filesystem or a partition
-                # table, and wiping it is the whole point (the user already confirmed). Without a terminal it
-                # only warns, which is why tests outside a terminal never showed this. -f also turns off its
-                # exclusive-open check, so it would discard a mounted device: ensure_target_unmounted is what
-                # guards that.
+                # The notice of -f ("Operation forced, data will be lost!") is printed once per chunk and says
+                # nothing new, so it is dropped; anything else blkdiscard prints still goes to the log.
+                # LC_ALL=C keeps the message untranslated, so the filter always matches.
                 # shellcheck disable=SC2086
-                if ! blkdiscard -f $options -o "$offset" -l "$chunk" "$TARGET_DISK" >> "$TEMP_LOG" 2>&1; then
+                output=$(LC_ALL=C blkdiscard $options -o "$offset" -l "$chunk" "$TARGET_DISK" 2>&1)
+                status=$?
+
+                if [ -n "$output" ]; then
+                    printf '%s\n' "$output" | grep -v -F 'Operation forced, data will be lost!' >> "$TEMP_LOG"
+                fi
+
+                if [ "$status" -ne 0 ]; then
                     echo "failed at offset $offset" > "$WIPE_STATUS_FILE"
                     exit 1
                 fi
@@ -2191,6 +2237,11 @@ dialog --backtitle "$BACKTITLE" \
     --title "Wait" \
     --infobox "\nFinishing the wipe on $TARGET_DISK...\n\nFlushing buffers and clearing old signatures." 7 60
 
+log_debug "Syncing filesystem buffers..."
+sync
+log_debug "Waiting 5 seconds for device to settle..."
+sleep 5
+
 log "Wipe result: $WIPE_RESULT, in $(( $(date +%s) - WIPE_START )) s."
 
 log "Disk wipe completed."
@@ -2584,7 +2635,7 @@ log "Starting RSYNC for ROOT partition..."
 ROOT_SRC_SIZE=$(df -h "$MNT_SRC_ROOT" --exclude="$MNT_SRC_ROOT/dev" --exclude="$MNT_SRC_ROOT/proc" --exclude="$MNT_SRC_ROOT/sys" --exclude="$MNT_SRC_ROOT/tmp" --exclude="$MNT_SRC_ROOT/run" --exclude="$MNT_SRC_ROOT/mnt" --exclude="$MNT_SRC_ROOT/media" 2>/dev/null | cut -f1)
 log_debug "Source ROOT size (excluding virtual fs): $ROOT_SRC_SIZE"
 log_debug "Target ROOT free space: $(df -h "$MNT_TGT_ROOT" 2>/dev/null | tail -1)"
-log_debug "rsync exclude list: /dev/*, /proc/*, /sys/*, /tmp/*, /run/*, /mnt/*, /media/*, /lost+found, /boot/*"
+log_debug "rsync exclude list: /dev/*, /proc/*, /sys/*, /tmp/*, /run/*, /mnt/*, /media/*, /lost+found, /boot/*, /var/log/journal/*, /var/log/armbian-install-amlogic/*, /var/cache/apt/archives/*.deb, /var/crash/*, /var/lib/systemd/coredump/*"
 log_debug "Source ROOT /boot contents (hidden by the BOOT mount, not copied): $(ls -A "$MNT_SRC_ROOT/boot" 2>/dev/null | head -20)"
 log_debug "rsync command: rsync ${RSYNC_ROOT_OPTS[*]} --stats $MNT_SRC_ROOT/ $MNT_TGT_ROOT/"
 
