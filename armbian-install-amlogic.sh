@@ -25,7 +25,6 @@ fi
 #   - fdisk: Partition table editor (standalone pkg on Debian 11+; binary ships
 #            with util-linux on older Ubuntu — checked by binary, not by package)
 #   - parted: Provides partprobe to notify kernel of partition changes
-#   - bsdextrautils (Debian 11+) / bsdmainutils (Ubuntu/older): Provides hexdump
 #   - pigz | gzip: Decompress the gzip-compressed U-Boot environment (ENV_FILE).
 #                  At least one of them must be installed and working. They are
 #                  NOT in DEPENDENCIES: they are handled separately below (see
@@ -65,15 +64,6 @@ APT_UPDATED=0
 # fdisk: standalone package on Debian 11+; already bundled in util-linux on older Ubuntu.
 if ! command -v fdisk &>/dev/null; then
     DEPENDENCIES+=(fdisk)
-fi
-
-# hexdump: provided by bsdextrautils (Debian 11+) or bsdmainutils (Ubuntu/older).
-if ! command -v hexdump &>/dev/null; then
-    if apt-cache show bsdextrautils &>/dev/null 2>&1; then
-        DEPENDENCIES+=(bsdextrautils)
-    else
-        DEPENDENCIES+=(bsdmainutils)
-    fi
 fi
 
 MISSING_PKGS=()
@@ -2474,8 +2464,6 @@ if [ "$ENV_INJECTION" == "true" ]; then
     fi
 
     log "Environment injection successful."
-    log_debug "Verifying injection by reading back first 64 bytes:"
-    dd if="$TARGET_DISK" bs=512 skip="$ENV_OFFSET" count=1 2>/dev/null | hexdump -C | head -4 >> "$TEMP_LOG"
 
     sync
     log_debug "Waiting 5 seconds after env injection..."
