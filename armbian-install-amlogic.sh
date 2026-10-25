@@ -1299,6 +1299,14 @@ format_duration() {
 
 }
 
+# Formats seconds as "HH:MM:SS".
+# Arguments: $1 - seconds.
+format_hms() {
+
+    printf '%02d:%02d:%02d' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )) $(( $1 % 60 ))
+
+}
+
 # Formats bytes as "N GiB" when they are a whole number of GiB, and as "N MiB" otherwise.
 # Arguments: $1 - bytes.
 format_size() {
@@ -1613,6 +1621,10 @@ if [ -z "$ORIGINAL_LOG_LEVEL" ]; then ORIGINAL_LOG_LEVEL=7; fi
 # Set by the "Exit to Shell" path: it is printed AFTER the screen is cleared, otherwise it would be erased
 EXIT_NOTE=""
 
+# Epoch seconds at the start of the session (set where the session header is written). on_exit
+# uses it to log the total time. Empty until then, so an exit before that logs nothing.
+SCRIPT_START=""
+
 # Temp file with the exit status of the wipe pipeline (PHASE 1). Declared here so on_exit can
 # remove it when the installer is interrupted while the wipe is running.
 WIPE_STATUS_FILE=""
@@ -1620,16 +1632,27 @@ WIPE_STATUS_FILE=""
 # Restores the terminal and kernel log level, cleans up mounts, and exits with
 # the status that triggered the EXIT, INT, or TERM trap.
 on_exit() {
+
     local rc=$?
     trap - INT TERM EXIT
     tput cnorm
     cleanup_mounts
+
+    if [ -n "$SCRIPT_START" ]; then
+        elapsed=$(( $(date +%s) - SCRIPT_START ))
+        log "Session ended at $(date '+%d/%m/%Y %H:%M:%S'). Total time: $(format_hms "$elapsed") (exit status $rc)."
+    fi
+
     [ -n "$WIPE_STATUS_FILE" ] && rm -f "$WIPE_STATUS_FILE"
+
     dmesg -n "$ORIGINAL_LOG_LEVEL"
     clear
     echo "Installation finished or interrupted."
+
     [ -n "$EXIT_NOTE" ] && echo "$EXIT_NOTE"
+
     exit "$rc"
+
 }
 
 trap on_exit EXIT
@@ -1713,6 +1736,7 @@ log_header() {
 echo "" > "$TEMP_LOG"
 
 DATE_TIME=$(date '+%d/%m/%Y %H:%M:%S')
+SCRIPT_START=$(date +%s)
 
 log_header "New Installation Session: $DATE_TIME"
 
@@ -2163,11 +2187,32 @@ if [ -z "$WIPE_RESULT" ]; then
 
 fi
 
+dialog --backtitle "$BACKTITLE" \
+    --title "Wait" \
+    --infobox "\nFinishing the wipe on $TARGET_DISK...\n\nFlushing buffers and clearing old signatures." 7 60
+
 log "Wipe result: $WIPE_RESULT, in $(( $(date +%s) - WIPE_START )) s."
 
 log "Disk wipe completed."
 log_debug "Post-wipe verification:"
 log_debug "  Partition table: $(blkid -o value -s PTTYPE "$TARGET_DISK" 2>/dev/null || echo 'none (expected after wipe)')"
+
+# Removes any filesystem, RAID or partition table signature still on the whole disk (a partial wipe
+# leaves the middle of the disk alone), so fdisk finds a clean disk and never stops to ask about an
+# old signature. --force is the flag util-linux documents for erasing a partition table signature
+# on a block device, and it turns off the exclusive-open check: ensure_target_unmounted is what
+# guards a disk in use. The signatures inside the old partitions are removed later, before mkfs.
+log "Erasing leftover signatures on $TARGET_DISK (wipefs)..."
+
+if wipefs --all --force "$TARGET_DISK" >> "$TEMP_LOG" 2>&1; then
+
+    log_debug "wipefs: signatures erased (or none found)."
+
+else
+
+    log_warn "wipefs failed on $TARGET_DISK (exit status $?): fdisk will run on the disk as it is."
+
+fi
 
 log_debug "Syncing filesystem buffers..."
 sync
