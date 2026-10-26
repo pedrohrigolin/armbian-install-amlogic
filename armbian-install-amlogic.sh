@@ -300,11 +300,17 @@ space_check_cleanup() {
 # Logs a pre-flight space-check failure and displays its reason to the user.
 # Arguments: $1 - human-readable failure details.
 space_check_fail() {
+
     log_error "Pre-flight space check FAILED:$1"
+
+    dialog_size 18 70
+
     dialog --backtitle "$BACKTITLE" \
            --title "Error" \
            --ok-label "OK" \
-           --msgbox "\nThe space check failed for $TARGET_DISK:\n$1\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." 18 70
+           --msgbox "\nThe space check failed for $TARGET_DISK:\n$1\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." \
+           "${DIALOG_SIZE[@]}"
+
 }
 
 # Verifies that BOOT and ROOT data fit the target partition layout before any
@@ -324,10 +330,13 @@ check_space_requirements() {
     local boot_stats boot_rc boot_used boot_avail
     local src_root_bytes root_stats root_rc root_used root_files root_reg root_dirs root_waste root_need root_avail
 
+    dialog_size 7 60
+
     # Shown right away: the first calculation (BOOT included) starts below.
     dialog --backtitle "$BACKTITLE" \
            --title "Wait" \
-           --infobox "\nCalculating required free space...\n\nThis may take a while. Please wait." 7 60
+           --infobox "\nCalculating required free space...\n\nThis may take a while. Please wait." \
+           "${DIALOG_SIZE[@]}"
 
     log_header "PRE-FLIGHT SPACE CHECK"
 
@@ -492,11 +501,17 @@ check_space_requirements() {
 # Returns 0 if valid, 1 otherwise (after showing the reason).
 # ------------------------------------------------------------------------------
 layout_check_fail() {
+
     log_error "Pre-flight layout validation FAILED:$1"
+
+    dialog_size 15 70
+
     dialog --backtitle "$BACKTITLE" \
            --title "Error" \
            --ok-label "OK" \
-           --msgbox "\nInvalid partition layout:\n$1\n\nNothing was modified.\nCheck the device profile (.conf) and the log at $TEMP_LOG." 15 70
+           --msgbox "\nInvalid partition layout:\n$1\n\nNothing was modified.\nCheck the device profile (.conf) and the log at $TEMP_LOG." \
+           "${DIALOG_SIZE[@]}"
+
 }
 
 # Validates partition offsets, BOOT size, and optional U-Boot env-image bounds
@@ -687,11 +702,14 @@ ensure_target_unmounted() {
 
             [ "$n" -gt 12 ] && list+="\n  ... and $((n - 12)) more"
 
+            dialog_size 20 70
+
             dialog --backtitle "$BACKTITLE" \
                    --title "Target disk in use" \
                    --yes-label "Unmount" \
                    --no-label "Exit" \
-                   --yesno "\nThese are mounted or in use on $TARGET_DISK:\n$list\n\nThe disk cannot be repartitioned while it is in use.\nUnmount them now?" 20 70
+                   --yesno "\nThese are mounted or in use on $TARGET_DISK:\n$list\n\nThe disk cannot be repartitioned while it is in use.\nUnmount them now?" \
+                   "${DIALOG_SIZE[@]}"
             
             if [ $? -ne 0 ]; then
                 log "Installation cancelled by user: target disk in use."
@@ -727,11 +745,14 @@ ensure_target_unmounted() {
 
                 fi
 
+                dialog_size 20 70
+
                 dialog --backtitle "$BACKTITLE" \
                        --title "Cannot release $dev" \
                        --yes-label "Retry" \
                        --no-label "Exit" \
-                       --yesno "\nFailed to $what:\n$RELEASE_ERR$holders_text" 20 70
+                       --yesno "\nFailed to $what:\n$RELEASE_ERR$holders_text" \
+                       "${DIALOG_SIZE[@]}"
 
                 if [ $? -ne 0 ]; then
                     log "Installation cancelled by user: could not release $dev."
@@ -751,10 +772,13 @@ ensure_target_unmounted() {
 
     log_error "Could not free $TARGET_DISK from active mounts."
     
+    dialog_size 10 60
+
     dialog --backtitle "$BACKTITLE" \
            --title "Error" \
            --ok-label "OK" \
-           --msgbox "\nCould not free $TARGET_DISK from active mounts.\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." 10 60
+           --msgbox "\nCould not free $TARGET_DISK from active mounts.\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." \
+           "${DIALOG_SIZE[@]}"
     
     return 1
 
@@ -1204,9 +1228,12 @@ select_target_disk() {   # sets TARGET_DISK; returns 1 if cancelled or nothing t
 
         [ "${#DISK_SKIPPED[@]}" -gt 0 ] && skipped=$(printf '  %s\n' "${DISK_SKIPPED[@]}")
 
+        dialog_size 18 "$DISK_BOX_W"    
+
         dialog --backtitle "$BACKTITLE" --title "No disk available" \
                --no-collapse --cr-wrap \
-               --msgbox "No eligible disk was found.\n\nSkipped:\n$skipped" 18 "$DISK_BOX_W"
+               --msgbox "No eligible disk was found.\n\nSkipped:\n$skipped" \
+               "${DIALOG_SIZE[@]}"
 
         return 1
 
@@ -1216,10 +1243,14 @@ select_target_disk() {   # sets TARGET_DISK; returns 1 if cancelled or nothing t
     count=$(( ${#DISK_MENU[@]} / 2 ))
     list_h=$(( count > 10 ? 10 : count ))
 
+    dialog_size $((list_h + 9)) "$DISK_BOX_W" "$list_h"
+
     TARGET_DISK=$(dialog --backtitle "$BACKTITLE" --title "Select target disk" \
         --no-collapse --cancel-label "Exit" \
         --menu "\nALL DATA on the selected disk will be erased.\n( ! = warning )" \
-        $(( list_h + 9 )) "$DISK_BOX_W" "$list_h" "${DISK_MENU[@]}" 2>&1 >/dev/tty) || return 1
+        "${DIALOG_SIZE[@]}" \
+        "${DISK_MENU[@]}" \
+        2>&1 >/dev/tty) || return 1
     [ -n "$TARGET_DISK" ]
 
 }
@@ -1354,13 +1385,17 @@ choose_wipe_mode() {
         *)       fast_text="not available (plain writes only)" ;;
     esac
 
+    dialog_size 25 75
+
     dialog --colors \
            --backtitle "$BACKTITLE" \
            --title "Wipe mode" \
            --yes-label "Auto" \
            --extra-button --extra-label "Full" \
            --no-label "Partial" \
-           --yesno "\nHow should $TARGET_DISK be wiped before the installation?\nFast erase on this disk: $fast_text\n\n\ZbAuto (recommended)\Zn\n  Fast erase when the disk supports it. Otherwise it wipes the start and the end of the disk, measures the speed and wipes the rest only if that takes up to $(format_duration "$WIPE_MAX_SECONDS").\n\n\ZbFull\Zn\n  Erases the whole disk: fast when supported, otherwise zeroes every byte (slow on big disks).\n\n\ZbPartial\Zn\n  Erases only the first $(format_size "$(wipe_head_bytes)") and the last $(format_size "$WIPE_TAIL_BYTES"). Quick, but the old data in the rest of the disk is NOT erased." 25 75
+           --yesno "\nHow should $TARGET_DISK be wiped before the installation?\nFast erase on this disk: $fast_text\n\n\ZbAuto (recommended)\Zn\n  Fast erase when the disk supports it. Otherwise it wipes the start and the end of the disk, measures the speed and wipes the rest only if that takes up to $(format_duration "$WIPE_MAX_SECONDS").\n\n\ZbFull\Zn\n  Erases the whole disk: fast when supported, otherwise zeroes every byte (slow on big disks).\n\n\ZbPartial\Zn\n  Erases only the first $(format_size "$(wipe_head_bytes)") and the last $(format_size "$WIPE_TAIL_BYTES"). Quick, but the old data in the rest of the disk is NOT erased." \
+           "${DIALOG_SIZE[@]}"
+    
     choice=$?
 
     # Exit status: Auto (Yes) 0, Partial (No) 1, Full (Extra) 3, ESC 255
@@ -1387,6 +1422,8 @@ wipe_dd_range() {
     local counter
     local writer
 
+    dialog_size 15 70 0
+
     WIPE_STATUS_FILE=$(mktemp /tmp/armbian-wipe-status.XXXXXX)
 
     (
@@ -1397,7 +1434,8 @@ wipe_dd_range() {
     ) 2>&1 | dialog \
             --backtitle "$BACKTITLE" \
             --title "Wait" \
-            --gauge "$text" 15 70 0
+            --gauge "$text" \
+            "${DIALOG_SIZE[@]}"
 
     read -r reader counter writer < "$WIPE_STATUS_FILE"
     rm -f "$WIPE_STATUS_FILE"
@@ -1481,6 +1519,8 @@ wipe_fast_ranges() {
         log_warn "wipefs failed on $TARGET_DISK before the fast wipe: blkdiscard may refuse the disk and the wipe will fall back to dd."
     fi    
 
+    dialog_size 15 70 0
+
     WIPE_STATUS_FILE=$(mktemp /tmp/armbian-wipe-status.XXXXXX)
 
     (
@@ -1522,7 +1562,8 @@ wipe_fast_ranges() {
     ) | dialog \
             --backtitle "$BACKTITLE" \
             --title "Wait" \
-            --gauge "$text" 15 70 0
+            --gauge "$text" \
+            "${DIALOG_SIZE[@]}"
 
     result=$(cat "$WIPE_STATUS_FILE")
     rm -f "$WIPE_STATUS_FILE"
@@ -1911,6 +1952,190 @@ log_header() {
     echo -e "================================================================================\n" >> "$TEMP_LOG"
 }
 
+# Dialog sizing (see dialog_size). The margin leaves room for the backtitle, the shadow of the box and
+# some padding: measured with dialog, 6 rows and 8 columns leave at least one free line above and below
+# the box and three free columns at its left. The minimum keeps the result usable on a tiny terminal.
+DIALOG_MARGIN_ROWS=6
+DIALOG_MARGIN_COLS=8
+DIALOG_MIN_ROWS=10
+DIALOG_MIN_COLS=40
+DIALOG_SIZE=()
+
+# Size of the terminal, set by get_terminal_size; the fallback is used when it cannot be measured
+TERMINAL_FALLBACK_ROWS=24
+TERMINAL_FALLBACK_COLS=80
+TERMINAL_ROWS=0
+TERMINAL_COLS=0
+TERMINAL_SIZE_WARNED=0
+
+# Measures the terminal and sets TERMINAL_ROWS and TERMINAL_COLS. stty reads the terminal of stdin, and
+# /dev/tty covers a stdin that was redirected. A size is accepted only when both numbers are positive
+# (a serial console often reports 0 0). When nothing works, the fallback size is set, the failure is
+# logged (only once per run, the size is measured again at every call) and 1 is returned.
+get_terminal_size() {
+
+    local method
+    local size
+    local rows
+    local cols
+
+    for method in stty_stdin stty_tty environment; do
+
+        case "$method" in
+            stty_stdin)     size=$(stty size 2>/dev/null) ;;
+            stty_tty)       size=$( { stty size < /dev/tty; } 2>/dev/null) ;;
+            environment)    size="${LINES:-} ${COLUMNS:-}" ;;
+        esac
+
+        read -r rows cols <<< "$size"
+
+        if [[ "$rows" =~ ^[0-9]{1,6}$ && "$cols" =~ ^[0-9]{1,6}$ ]] && [ "$((10#$rows))" -gt 0 ] && [ "$((10#$cols))" -gt 0 ]; then
+
+            TERMINAL_ROWS=$(( 10#$rows ))
+            TERMINAL_COLS=$(( 10#$cols ))
+
+            return 0
+
+        fi
+
+    done
+
+    TERMINAL_ROWS=$TERMINAL_FALLBACK_ROWS
+    TERMINAL_COLS=$TERMINAL_FALLBACK_COLS
+
+    if [ "$TERMINAL_SIZE_WARNED" -eq 0 ]; then
+
+        TERMINAL_SIZE_WARNED=1
+        log_warn "Could not measure the terminal: using ${TERMINAL_ROWS}x${TERMINAL_COLS} for the size of the dialogs."
+
+    fi
+
+    return 1
+
+}
+
+# Chooses the size of a dialog from the maximum the caller wants and from the size of the terminal.
+# The terminal minus a margin (DIALOG_MARGIN_ROWS and DIALOG_MARGIN_COLS) is the largest size a dialog
+# gets. Each dimension is decided on its own:
+#   - a number that fits is kept; a number that does not fit becomes the size that fits
+#   - auto, a missing or an invalid value becomes the size that fits (an invalid one is also logged)
+#   - 0 is passed as it is: dialog sizes that dimension by itself, with no margin
+# The optional third value is the height of the list of a menu, checklist or radiolist. When the height
+# had to be reduced, the list is reduced in the same proportion (never below 1 line). With auto, the list
+# is the height of the dialog minus 8, as in the build script of Armbian; a number is also kept within it
+# when the height is auto.
+# Arguments: $1 - height; $2 - width; $3 - height of the list (optional).
+# Sets DIALOG_SIZE (array): height, width and, when a third value was given, the height of the list.
+# Use it as "${DIALOG_SIZE[@]}" right after the call.
+dialog_size() {
+
+    local -a requested=("${1:-}" "${2:-}" "${3:-}")
+    local -a names=("height" "width" "list height")
+    local -a kind=()
+    local -a value=()
+    local avail_h
+    local avail_w
+    local h
+    local w
+    local l
+    local asked
+    local i
+
+    for i in 0 1 2; do
+
+        if [ -z "${requested[i]}" ] || [ "${requested[i]}" = "auto" ]; then
+
+            kind[i]="auto"
+
+        elif [[ "${requested[i]}" =~ ^[0-9]{1,6}$ ]]; then
+
+            value[i]=$(( 10#${requested[i]} ))
+            kind[i]="num"
+            [ "${value[i]}" -eq 0 ] && kind[i]="zero"
+
+        else
+
+            kind[i]="auto"
+            log_warn "dialog_size: invalid ${names[i]} '${requested[i]}': using the calculated size."
+
+        fi
+
+    done
+
+    get_terminal_size
+
+    avail_h=$(( TERMINAL_ROWS - DIALOG_MARGIN_ROWS ))
+    avail_w=$(( TERMINAL_COLS - DIALOG_MARGIN_COLS ))
+
+    [ "$avail_h" -lt "$DIALOG_MIN_ROWS" ] && avail_h=$DIALOG_MIN_ROWS
+    [ "$avail_w" -lt "$DIALOG_MIN_COLS" ] && avail_w=$DIALOG_MIN_COLS
+
+    case "${kind[0]}" in
+        zero)   h=0 ;;
+        num)    h=${value[0]}; [ "$h" -gt "$avail_h" ] && h=$avail_h ;;
+        *)      h=$avail_h ;;
+    esac
+
+    case "${kind[1]}" in
+        zero)   w=0 ;;
+        num)    w=${value[1]}; [ "$w" -gt "$avail_w" ] && w=$avail_w ;;
+        *)      w=$avail_w ;;
+    esac
+
+    DIALOG_SIZE=("$h" "$w")
+
+    if [ "$#" -ge 3 ]; then
+
+        case "${kind[2]}" in
+
+            zero)
+
+                l=0
+                ;;
+
+            num)
+
+                l=${value[2]}
+
+                if [ "${kind[0]}" = "num" ] && [ "$h" -lt "${value[0]}" ]; then
+
+                    # The height was reduced: the list follows in the same proportion
+                    l=$(( l * h / value[0] ))
+
+                elif [ "${kind[0]}" = "auto" ] && [ "$l" -gt $(( h - 8 )) ]; then
+
+                    l=$(( h - 8 ))
+
+                fi
+
+                [ "$l" -lt 1 ] && l=1
+                ;;
+
+            *)
+
+                l=0
+
+                if [ "$h" -ne 0 ]; then
+
+                    l=$(( h - 8 ))
+                    [ "$l" -lt 1 ] && l=1
+
+                fi
+                ;;
+
+        esac
+
+        DIALOG_SIZE+=("$l")
+
+    fi
+
+    asked="'${1:-}' '${2:-}'"
+    [ "$#" -ge 3 ] && asked+=" '$3'"
+
+    log_debug "dialog_size: terminal ${TERMINAL_ROWS}x${TERMINAL_COLS}, asked $asked, result ${DIALOG_SIZE[*]}"
+
+}
+
 # Clear previous log
 echo "" > "$TEMP_LOG"
 
@@ -1970,9 +2195,12 @@ P2_START=$((OFFSET_START + BOOT_WIDTH_SECTORS))
 
 BOOT_SIZE_STR="+${BOOT_SIZE_MB}M"
 
+dialog_size 5 40
+
 dialog --backtitle "$BACKTITLE" \
     --title "Wait" \
-    --infobox "\nDetecting available disks..." 5 40
+    --infobox "\nDetecting available disks..." \
+    "${DIALOG_SIZE[@]}"
 
 # ------------------------------------------------------------------------------
 # DISK DETECTION
@@ -1990,10 +2218,13 @@ if [ -z "$ROOT_DISK" ]; then
 
     log_error "Could not determine the disk of the running root filesystem (findmnt returned: '$ROOT_PART')."
 
+    dialog_size 13 65
+
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nCould not determine which disk holds the running system (root: '$ROOT_PART').\n\nThe installer cannot continue, to avoid erasing the running system.\n\nCheck the log at $TEMP_LOG for details." 13 65
+        --msgbox "\nCould not determine which disk holds the running system (root: '$ROOT_PART').\n\nThe installer cannot continue, to avoid erasing the running system.\n\nCheck the log at $TEMP_LOG for details." \
+        "${DIALOG_SIZE[@]}"
 
     exit 1
 
@@ -2091,6 +2322,8 @@ BOARD_OPTIONS+=("$GENERIC_INDEX" "Generic / Standard Installation (No U-Boot Mod
 
 log "Available installation profiles for selection: ${BOARD_OPTIONS[*]}"
 
+dialog_size 15 75 8
+
 # 3. Show Menu
 CHOICE_INDEX=$(dialog --clear \
     --backtitle "$BACKTITLE" \
@@ -2098,7 +2331,7 @@ CHOICE_INDEX=$(dialog --clear \
     --ok-label "Select" \
     --cancel-label "Exit" \
     --menu "\nSelect the target device configuration:\n" \
-    15 75 8 \
+    "${DIALOG_SIZE[@]}" \
     "${BOARD_OPTIONS[@]}" \
     2>&1 >/dev/tty)
 
@@ -2110,12 +2343,15 @@ fi
 
 if [ "$CHOICE_INDEX" -eq "$GENERIC_INDEX" ]; then
     
+    dialog_size 16 65
+
     dialog --backtitle "$BACKTITLE" \
            --title "\Z1\ZbWARNING: GENERIC INSTALLATION\Zn" \
            --colors \
            --yes-label "Proceed Anyway" \
            --no-label "Exit" \
-           --yesno "\nYou selected the \Z1Generic Installation\Zn.\n\nThis mode will \Z1NOT\Zn inject any custom U-Boot environment variables.\n\n\Z1RISK:\Zn On locked devices (like HTV, BTV, ATV), the factory bootloader might fail to load Linux without these modifications, resulting in a black screen or boot loop.\n\nUse this only if:\n1. Your device has an unlocked/standard bootloader.\n2. You are sure you don't need special memory offsets.\n\nDo you want to proceed?" 16 65
+           --yesno "\nYou selected the \Z1Generic Installation\Zn.\n\nThis mode will \Z1NOT\Zn inject any custom U-Boot environment variables.\n\n\Z1RISK:\Zn On locked devices (like HTV, BTV, ATV), the factory bootloader might fail to load Linux without these modifications, resulting in a black screen or boot loop.\n\nUse this only if:\n1. Your device has an unlocked/standard bootloader.\n2. You are sure you don't need special memory offsets.\n\nDo you want to proceed?" \
+           "${DIALOG_SIZE[@]}"
     
     if [ $? -ne 0 ]; then
         log "Installation cancelled by user at GENERIC installation warning."
@@ -2250,12 +2486,15 @@ ensure_target_unmounted || exit 1
 
 choose_wipe_mode
 
+dialog_size 18 70
+
 dialog --colors \
        --backtitle "$BACKTITLE" \
        --title "\Z1\Zb!!! CRITICAL WARNING !!!\Zn" \
        --yes-label "Continue" \
        --no-label "Exit" \
-       --yesno "\nTarget Device: \Z1\Zb$TARGET_DISK\Zn\n\nThis operation will \Z1\ZbERASE ALL DATA\Zn on the selected storage.\nThe partition table will be overwritten.\n\nThis action is \Z1\ZbIRREVERSIBLE\Zn.\n\nWipe: \Zb$WIPE_PLAN\Zn\n\nAre you absolutely sure you want to proceed?" 18 70
+       --yesno "\nTarget Device: \Z1\Zb$TARGET_DISK\Zn\n\nThis operation will \Z1\ZbERASE ALL DATA\Zn on the selected storage.\nThe partition table will be overwritten.\n\nThis action is \Z1\ZbIRREVERSIBLE\Zn.\n\nWipe: \Zb$WIPE_PLAN\Zn\n\nAre you absolutely sure you want to proceed?" \
+       "${DIALOG_SIZE[@]}"
 
 EXIT_CODE=$?
 if [ $EXIT_CODE -ne 0 ]; then
@@ -2360,18 +2599,24 @@ if [ -z "$WIPE_RESULT" ]; then
 
     log_error "Disk wipe failed on $TARGET_DISK."
 
+    dialog_size 12 60
+
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nFailed to wipe $TARGET_DISK.\n\nThe disk may be partially erased. Do not reboot from it.\n\nCheck the log at $TEMP_LOG for details." 12 60
+        --msgbox "\nFailed to wipe $TARGET_DISK.\n\nThe disk may be partially erased. Do not reboot from it.\n\nCheck the log at $TEMP_LOG for details." \
+        "${DIALOG_SIZE[@]}"
 
     exit 1
 
 fi
 
+dialog_size 7 60
+
 dialog --backtitle "$BACKTITLE" \
     --title "Wait" \
-    --infobox "\nFinishing the wipe on $TARGET_DISK...\n\nFlushing buffers and clearing old signatures." 7 60
+    --infobox "\nFinishing the wipe on $TARGET_DISK...\n\nFlushing buffers and clearing old signatures." \
+    "${DIALOG_SIZE[@]}"
 
 log_debug "Syncing filesystem buffers..."
 sync
@@ -2421,10 +2666,13 @@ if [ "$ENV_INJECTION" == "true" ]; then
     log_debug "ENV_FILE size: $(stat -c%s "$ENV_FILE") bytes"
     log_debug "DD command: dd if=$ENV_FILE of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc,nocreat"
 
+    dialog_size 7 60
+
     dialog \
         --backtitle "$BACKTITLE" \
         --title "Wait" \
-        --infobox "\nInjecting bootloader environment for $BOARD_NAME..." 5 60
+        --infobox "\nInjecting bootloader environment for $BOARD_NAME..." \
+        "${DIALOG_SIZE[@]}"
     
     # Write environment binary to specific sector offset
     if [[ "$ENV_FILE" == *.gz ]]; then
@@ -2457,7 +2705,9 @@ if [ "$ENV_INJECTION" == "true" ]; then
         log_error "Environment injection failed! Exit code: $DD_EXIT_CODE"
         log_debug "Checking if target disk is still accessible: $(ls -la "$TARGET_DISK" 2>&1)"
 
-        dialog --msgbox "Error injecting U-Boot environment.\nCheck log." 8 50
+        dialog_size 8 50
+
+        dialog --msgbox "Error injecting U-Boot environment.\nCheck log." "${DIALOG_SIZE[@]}"
 
         exit 1
 
@@ -2471,9 +2721,12 @@ if [ "$ENV_INJECTION" == "true" ]; then
 
 fi
 
+dialog_size 7 55
+
 dialog --backtitle "$BACKTITLE" \
     --title "Wait" \
-    --infobox "\nCreating partition table on $TARGET_DISK..." 5 55
+    --infobox "\nCreating partition table on $TARGET_DISK..." \
+    "${DIALOG_SIZE[@]}"
 
 log "Running fdisk on $TARGET_DISK..."
 log_debug "fdisk parameters:"
@@ -2518,10 +2771,13 @@ if [ $PARTPROBE_EXIT -ne 0 ]; then
     
     log_error "fdisk/partprobe failed. Exit code: $PARTPROBE_EXIT"
 
+    dialog_size 10 60
+
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nFailed to create partition table on $TARGET_DISK.\n\nCheck the log at $TEMP_LOG for details." 10 60
+        --msgbox "\nFailed to create partition table on $TARGET_DISK.\n\nCheck the log at $TEMP_LOG for details." \
+        "${DIALOG_SIZE[@]}"
 
     exit 1
 
@@ -2543,10 +2799,13 @@ if [ "$LAYOUT_PARTS" -ne 2 ] || [ "$LAYOUT_P1_START" != "$OFFSET_START" ] || [ "
 
     log_error "Partition layout on $TARGET_DISK does not match the requested one."
 
+    dialog_size 15 70
+
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nThe partition table created on $TARGET_DISK does not match the requested layout.\n\nExpected start/size: $OFFSET_START / $BOOT_WIDTH_SECTORS (BOOT) and $P2_START (ROOT).\nFound: $LAYOUT_P1_START / $LAYOUT_P1_SIZE and $LAYOUT_P2_START.\n\nCheck the log at $TEMP_LOG for details." 15 70
+        --msgbox "\nThe partition table created on $TARGET_DISK does not match the requested layout.\n\nExpected start/size: $OFFSET_START / $BOOT_WIDTH_SECTORS (BOOT) and $P2_START (ROOT).\nFound: $LAYOUT_P1_START / $LAYOUT_P1_SIZE and $LAYOUT_P2_START.\n\nCheck the log at $TEMP_LOG for details." \
+        "${DIALOG_SIZE[@]}"
 
     exit 1
 
@@ -2600,9 +2859,12 @@ done
 
 log_header "PHASE 2: FORMATTING"
 
+dialog_size 7 55
+
 dialog --backtitle "$BACKTITLE" \
     --title "Wait" \
-    --infobox "\nFormatting partitions on $TARGET_DISK..." 5 55
+    --infobox "\nFormatting partitions on $TARGET_DISK..." \
+    "${DIALOG_SIZE[@]}"
 
 # Old filesystem signatures inside the new partitions (a partial wipe leaves them) would confuse
 # blkid; fdisk only reports them
@@ -2622,10 +2884,13 @@ if [ $MKFS_VFAT_EXIT -ne 0 ]; then
     log_error "Failed to format BOOT partition. Exit code: $MKFS_VFAT_EXIT"
     log_debug "Checking partition state: $(blkid -p "$TARGET_BOOT" 2>&1 || echo "(blkid exit code $?)")"
     
+    dialog_size 10 60
+
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nFailed to format BOOT partition on $TARGET_DISK.\n\nCheck the log at $TEMP_LOG for details." 10 60
+        --msgbox "\nFailed to format BOOT partition on $TARGET_DISK.\n\nCheck the log at $TEMP_LOG for details." \
+        "${DIALOG_SIZE[@]}"
     
     exit 1
 
@@ -2647,10 +2912,13 @@ if [ $MKFS_EXT4_EXIT -ne 0 ]; then
     log_error "Failed to format ROOT partition. Exit code: $MKFS_EXT4_EXIT"
     log_debug "Checking partition state: $(blkid -p "$TARGET_ROOT" 2>&1 || echo "(blkid exit code $?)")"
     
+    dialog_size 10 60
+
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nFailed to format ROOT partition on $TARGET_DISK.\n\nCheck the log at $TEMP_LOG for details." 10 60
+        --msgbox "\nFailed to format ROOT partition on $TARGET_DISK.\n\nCheck the log at $TEMP_LOG for details." \
+        "${DIALOG_SIZE[@]}"
     
     exit 1
 
@@ -2668,9 +2936,12 @@ log_debug "  MNT_SRC_ROOT: $MNT_SRC_ROOT"
 log_debug "  MNT_TGT_BOOT: $MNT_TGT_BOOT"
 log_debug "  MNT_TGT_ROOT: $MNT_TGT_ROOT"
 
+dialog_size 7 55
+
 dialog --backtitle "$BACKTITLE" \
        --title "Wait" \
-       --infobox "\nCreating mount points and mounting partitions..." 5 55
+       --infobox "\nCreating mount points and mounting partitions..." \
+       "${DIALOG_SIZE[@]}"
 
 # ------------------------------------------------------------------------------
 # MOUNT PARTITIONS
@@ -2712,10 +2983,13 @@ if [ $EXIT_CODE -ne 0 ]; then
     
     log_error "Failed to mount one or more partitions. Check individual mount logs above."
     
+    dialog_size 15 60
+
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nFailed to mount one or more partitions.\nInstallation cannot continue.\n\nCheck the log at $TEMP_LOG for details." 15 60
+        --msgbox "\nFailed to mount one or more partitions.\nInstallation cannot continue.\n\nCheck the log at $TEMP_LOG for details." \
+        "${DIALOG_SIZE[@]}"
 
     exit 1
 
@@ -2735,9 +3009,12 @@ log_debug "Source BOOT size: $BOOT_SRC_SIZE"
 log_debug "Source BOOT contents: $(ls -la "$MNT_SRC_BOOT" 2>/dev/null | head -20)"
 log_debug "rsync command: rsync ${RSYNC_BOOT_OPTS[*]} --stats $MNT_SRC_BOOT/ $MNT_TGT_BOOT/"
 
+dialog_size 7 60
+
 dialog --backtitle "$BACKTITLE" \
        --title "Wait" \
-       --infobox "\nCopying BOOT partition data...\n\nThis may take a while. Please wait." 7 60
+       --infobox "\nCopying BOOT partition data...\n\nThis may take a while. Please wait." \
+       "${DIALOG_SIZE[@]}"
 
 # Options are defined in RSYNC_BOOT_OPTS (top of the script), shared with the space check.
 # --stats is added here only: it leaves a summary in the log (the dry-run adds its own).
@@ -2751,10 +3028,13 @@ if [ $CP_BOOT_EXIT -ne 0 ]; then
     log_error "Failed to copy BOOT partition data. Exit code: $CP_BOOT_EXIT"
     log_debug "Target BOOT free space: $(df -h "$MNT_TGT_BOOT" 2>/dev/null | tail -1)"
     
+    dialog_size 15 60
+
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nFailed to copy BOOT partition data.\nInstallation cannot continue.\n\nCheck the log at $TEMP_LOG for details." 15 60
+        --msgbox "\nFailed to copy BOOT partition data.\nInstallation cannot continue.\n\nCheck the log at $TEMP_LOG for details." \
+        "${DIALOG_SIZE[@]}"
 
     exit 1
 
@@ -2773,9 +3053,12 @@ log_debug "rsync exclude list: /dev/*, /proc/*, /sys/*, /tmp/*, /run/*, /mnt/*, 
 log_debug "Source ROOT /boot contents (hidden by the BOOT mount, not copied): $(ls -A "$MNT_SRC_ROOT/boot" 2>/dev/null | head -20)"
 log_debug "rsync command: rsync ${RSYNC_ROOT_OPTS[*]} --stats $MNT_SRC_ROOT/ $MNT_TGT_ROOT/"
 
+dialog_size 7 60
+
 dialog --backtitle "$BACKTITLE" \
        --title "Wait" \
-       --infobox "\nCopying ROOT partition data...\n\nThis may take a while. Please wait." 7 60
+       --infobox "\nCopying ROOT partition data...\n\nThis may take a while. Please wait." \
+       "${DIALOG_SIZE[@]}"
 
 # ROOT PARTITION COPY (rsync)
 # Flags: -a (archive), -A (ACLs), -X (xattrs), -H (hardlinks), --numeric-ids, --delete (sync)
@@ -2804,10 +3087,13 @@ if [ $RSYNC_EXIT -ne 0 ] && [ $RSYNC_EXIT -ne 24 ]; then
     log_debug "rsync exit codes: 24=some source files vanished, 25=max delete limit reached"
     log_debug "Target ROOT free space: $(df -h "$MNT_TGT_ROOT" 2>/dev/null | tail -1)"
     
+    dialog_size 15 60
+
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nFailed to copy ROOT partition data.\nInstallation cannot continue.\n\nCheck the log at $TEMP_LOG for details." 15 60
+        --msgbox "\nFailed to copy ROOT partition data.\nInstallation cannot continue.\n\nCheck the log at $TEMP_LOG for details." \
+        "${DIALOG_SIZE[@]}"
 
     exit 1
 
@@ -2818,9 +3104,12 @@ log_debug "Target ROOT disk usage: $(df -h "$MNT_TGT_ROOT" 2>/dev/null | tail -1
 
 log_header "PHASE 4: CONFIGURATION & UUIDs"
 
+dialog_size 7 60
+
 dialog --backtitle "$BACKTITLE" \
        --title "Final Configurations" \
-       --infobox "\nUpdating UUIDs and boot configuration...\n\nThis may take a while. Please wait." 7 60
+       --infobox "\nUpdating UUIDs and boot configuration...\n\nThis may take a while. Please wait." \
+       "${DIALOG_SIZE[@]}"
 
 # ------------------------------------------------------------------------------
 # UUID DETECTION
@@ -2864,7 +3153,9 @@ if [ -z "$NEW_UUID_ROOT" ] || [ -z "$NEW_UUID_BOOT" ]; then
     log_debug "lsblk UUID for BOOT: $(lsblk -no UUID "$TARGET_BOOT" 2>/dev/null)"
     log_debug "lsblk UUID for ROOT: $(lsblk -no UUID "$TARGET_ROOT" 2>/dev/null)"
     
-    dialog --msgbox "Critical Error: Could not read new UUIDs." 10 60
+    dialog_size 7 60
+
+    dialog --msgbox "Critical Error: Could not read new UUIDs." "${DIALOG_SIZE[@]}"
 
     exit 1
 
@@ -2942,22 +3233,29 @@ else
 
         log "ERROR: No DTB files found."
 
-        dialog --msgbox "No .dtb files found in $DTB_SEARCH_DIR.\nCannot configure bootloader automatically." 10 50
+        dialog_size 10 50
+
+        dialog --msgbox "No .dtb files found in $DTB_SEARCH_DIR.\nCannot configure bootloader automatically." "${DIALOG_SIZE[@]}"
 
         SELECTED_DTB_REL=""
 
     else
 
+        dialog_size 15 60
+
         dialog --backtitle "$BACKTITLE" \
             --title "DTB Selection" \
-            --msgbox "\nWe need to specify the correct Device Tree Blob (DTB).\n\nSelecting the wrong DTB may cause boot failure or Wi-Fi issues.\n\nExample:\n- S905X usually uses 'meson-gxl-s905x...'\n- S905W usually uses 'meson-gxl-s905w...'" 14 60
+            --msgbox "\nWe need to specify the correct Device Tree Blob (DTB).\n\nSelecting the wrong DTB may cause boot failure or Wi-Fi issues.\n\nExample:\n- S905X usually uses 'meson-gxl-s905x...'\n- S905W usually uses 'meson-gxl-s905w...'" \
+            "${DIALOG_SIZE[@]}"
+
+        dialog_size 20 75 10
 
         SELECTED_DTB_REL=$(dialog --clear \
             --backtitle "$BACKTITLE" \
             --title "Select Hardware Model (DTB)" \
             --no-tags \
             --menu "\nChoose the DTB file that matches your TV Box:\n" \
-            20 75 10 \
+            "${DIALOG_SIZE[@]}" \
             "${DTB_OPTIONS[@]}" \
             2>&1 >/dev/tty)
         
@@ -3039,12 +3337,21 @@ log "Updating /etc/fstab with new UUIDs..."
 FSTAB_FILE="$MNT_TGT_ROOT/etc/fstab"
 log_var FSTAB_FILE
 
+# none: the source had no fstab; kept: the old one is /etc/fstab.old; failed: it could not be saved
+FSTAB_BACKUP_STATUS="none"
+
 if [ -f "$FSTAB_FILE" ]; then
     log "Backing up existing fstab..."
     log_debug "Original fstab content:"
     cat "$FSTAB_FILE" >> "$TEMP_LOG" 2>&1
-    mv "$FSTAB_FILE" "${FSTAB_FILE}.old"
-    log_debug "Backup created at: ${FSTAB_FILE}.old"
+
+    if mv "$FSTAB_FILE" "${FSTAB_FILE}.old"; then
+        FSTAB_BACKUP_STATUS="kept"
+        log_debug "Backup created at: ${FSTAB_FILE}.old"
+    else
+        FSTAB_BACKUP_STATUS="failed"
+        log_warn "Could not move the old fstab to ${FSTAB_FILE}.old"
+    fi
 else
     log_debug "No existing fstab found at $FSTAB_FILE"
 fi
@@ -3189,9 +3496,12 @@ fi
 
 log_header "PHASE 5: FINALIZATION"
 
+dialog_size 7 60
+
 dialog --backtitle "$BACKTITLE" \
        --title "Finishing" \
-       --infobox "\nFinalizing installation and cleaning up...\n\nPlease wait." 7 60
+       --infobox "\nFinalizing installation and cleaning up...\n\nPlease wait." \
+       "${DIALOG_SIZE[@]}"
 
 log "Forcing final sync to disk..."
 log_debug "Sync started at: $(date '+%H:%M:%S')"
@@ -3219,6 +3529,7 @@ log "Target BOOT: $TARGET_BOOT (UUID: $NEW_UUID_BOOT)"
 log "Target ROOT: $TARGET_ROOT (UUID: $NEW_UUID_ROOT)"
 log "Partition Offset: $OFFSET_START sectors"
 log "Environment Injection: $ENV_INJECTION"
+log "Old fstab: $FSTAB_BACKUP_STATUS"
 log "SSH Host Keys: $SSH_RESET_STATUS"
 log "Machine ID Reset: $MACHINE_ID_RESET_STATUS"
 log "Disk Wipe: $WIPE_RESULT"
@@ -3227,7 +3538,7 @@ log_debug "Log file location: $TEMP_LOG"
 
 # ------------------------------------------------------------------------------
 # IDENTITY NOTICE
-# What the user must know about the SSH host keys and the machine ID, in two formats:
+# What the user must know about the SSH host keys, the machine ID and the fstab, in two formats:
 # DIALOG_NOTICE (dialog markup, shown in the final dialog) and PLAIN_NOTICE (printed after
 # the exit to the shell, where the commands can be copied).
 # ------------------------------------------------------------------------------
@@ -3265,6 +3576,23 @@ else
 
 fi
 
+# fstab: the new one mounts only /, /boot and /tmp (see FSTAB CONFIGURATION)
+case "$FSTAB_BACKUP_STATUS" in
+
+    kept)
+
+        DIALOG_NOTICE+="\n\ZbOther mounts:\Zn the new fstab only mounts /, /boot and /tmp. If the old one had data disks, network shares or swap files, they were not carried over. The old fstab is /etc/fstab.old on $TARGET_DISK.\n"
+        PLAIN_NOTICE+=$'The new fstab only mounts /, /boot and /tmp. If the fstab of the installation media had\nother mounts (data disks, network shares, swap files), they were not carried over. The old\nfstab is /etc/fstab.old on the disk that received the installation ('"$TARGET_DISK"$'). To bring\nan entry back, copy it from /etc/fstab.old to /etc/fstab.\n\n'
+        ;;
+
+    failed)
+
+        DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the old fstab could not be saved, and the new one only mounts /, /boot and /tmp. Any other mount of the installation media (data disks, network shares, swap files) must be added again.\n"
+        PLAIN_NOTICE+=$'WARNING: the old fstab could not be saved, and the new one only mounts /, /boot and /tmp.\nAny other mount of the installation media (data disks, network shares, swap files) must be\nadded again to /etc/fstab.\n\n'
+        ;;
+
+esac
+
 if [ "$WIPE_RESULT" = "partial" ]; then
 
     DIALOG_NOTICE+="\n\Z1\ZbPartial wipe:\Zn the old data outside the start and the end of the disk was NOT erased.\n"
@@ -3272,13 +3600,15 @@ if [ "$WIPE_RESULT" = "partial" ]; then
 
 fi
 
+dialog_size 26 75
+
 dialog --colors \
        --backtitle "$BACKTITLE" \
        --title "Installation Complete" \
        --yes-label "Power Off" \
        --no-label "Exit to Shell" \
        --yesno "\n\Z2\ZbARMBIAN INSTALLATION COMPLETED SUCCESSFULLY!\Zn\n\nThe system has been installed to $TARGET_DISK.\nYou can now remove the USB Drive / SD Card.\n$DIALOG_NOTICE\nWould you like to power off the device now?" \
-       22 75
+       "${DIALOG_SIZE[@]}"
 
 EXIT_CODE=$?
 log_debug "Final dialog exit code: $EXIT_CODE"
