@@ -215,625 +215,150 @@ RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --delete
     --exclude='/var/cache/apt/archives/*.deb'
     --exclude='/var/crash/*' --exclude='/var/lib/systemd/coredump/*')
 
+# ==============================================================================
+# FUNCTIONS
+# Defined in the order they depend on each other: a function only uses the ones above it.
+#
+#   1. Logging                      6. Pre-flight checks (layout, space)
+#   2. Formatting helpers           7. Target disk in-use guard
+#   3. Terminal and dialog size     8. Disk wipe
+#   4. Exit handling                9. SoC detection
+#   5. Disk selection
+# ==============================================================================
+ 
+# ==============================================================================
+# 1. LOGGING
+# ==============================================================================
+
 # ------------------------------------------------------------------------------
-# CLEANUP FUNCTION
-# Unmounts all partitions and removes temporary directories.
-# Called on exit (trap) or when an error occurs.
-# Uses lazy unmount (-l) as fallback for stubborn mounts.
+# LOGGING FUNCTIONS
+# All operations are logged to a temporary file for debugging purposes.
+# log(): Appends timestamped messages to the log file (default: INFO level).
+# log_debug(): Detailed debug information for troubleshooting.
+# log_error(): Error messages with ERROR prefix.
+# log_warn(): Warning messages with WARN prefix.
+# log_var(): Dumps variable name, value, and type for debugging.
+# log_state(): Logs current state of important variables.
+# log_header(): Creates a visual separator for major phases in the log.
+# log_cmd(): Logs a command and its exit code after execution.
 # ------------------------------------------------------------------------------
-cleanup_mounts() {
+TEMP_LOG="/tmp/armbian-install-amlogic.log"
 
-    if [ -z "$WORK_DIR" ]; then return; fi
-
-    umount "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
-
-    umount -l "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null    
-
-    if [ -d "$WORK_DIR" ]; then
-        rmdir "$WORK_DIR" 2>/dev/null || rm -rf --one-file-system "$WORK_DIR" 2>/dev/null
-    fi
-
+# Writes an informational message with a timestamp to TEMP_LOG.
+# Arguments: $1 - message text.
+log() {
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO]  $1" >> "$TEMP_LOG"
 }
 
-# ------------------------------------------------------------------------------
-# PRE-FLIGHT SPACE CHECK
-# Verifies, BEFORE any destructive operation, that the data to be copied fits in
-# the target layout: [OFFSET_START][BOOT][ROOT = remaining space].
-#
-#   BOOT: always measured with rsync --dry-run (RSYNC_BOOT_OPTS). There is no
-#         shortcut because -L can copy symlinked content more than once, so the
-#         size of the source partition is not an upper bound.
-#   ROOT: 1) shortcut: if the WHOLE source ROOT partition fits in the target
-#            ROOT minus the headroom, the data fits for sure and the file tree
-#            is never read.
-#         2) otherwise rsync --dry-run (RSYNC_ROOT_OPTS) measures the real cost.
-#
-# Both dry-runs read the source partitions mounted on their own (MNT_CHECK_*),
-# exactly like PHASE 3 mounts them, so the file tree is the one the real copy
-# will see (no submounts of the running system).
-#
-# rsync reports bytes of data, not disk blocks. For ROOT an allowance per file
-# and per directory is added for block rounding; ext4 metadata is covered by
-# treating only part of the partition as usable.
-#
-# Globals used: TARGET_DISK P2_START BOOT_SIZE_MB ACTUAL_BOOT ACTUAL_ROOT
-#               CHECK_DIR MNT_CHECK_BOOT MNT_CHECK_ROOT CHECK_DST_DIR
-#               RSYNC_BOOT_OPTS RSYNC_ROOT_OPTS BACKTITLE TEMP_LOG
-# Returns 0 if everything fits, 1 otherwise (after showing the reason).
-# ------------------------------------------------------------------------------
+# Writes a debug message with a timestamp to TEMP_LOG.
+# Arguments: $1 - message text.
+log_debug() {
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] $1" >> "$TEMP_LOG"
+}
 
+# Writes an error message with a timestamp to TEMP_LOG.
+# Arguments: $1 - message text.
+log_error() {
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] $1" >> "$TEMP_LOG"
+}
+
+# Writes a warning message with a timestamp to TEMP_LOG.
+# Arguments: $1 - message text.
+log_warn() {
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [WARN]  $1" >> "$TEMP_LOG"
+}
+
+# Logs a variable name, value and whether it is set or empty.
+# Arguments: $1 - name of a variable available in the current shell.
+log_var() {
+    local var_name="$1"
+    local var_value="${!var_name}"
+    local var_status="SET"
+    [ -z "$var_value" ] && var_status="EMPTY"
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] VAR: $var_name = '$var_value' [$var_status]" >> "$TEMP_LOG"
+}
+
+# Logs multiple variables as one labeled state snapshot.
+# Arguments: $1 - snapshot label; $2 onward - variable names to include.
+log_state() {
+    local label="$1"
+    shift
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [STATE] --- $label ---" >> "$TEMP_LOG"
+    for var_name in "$@"; do
+        local var_value="${!var_name}"
+        local var_status="SET"
+        [ -z "$var_value" ] && var_status="EMPTY"
+        echo -e "    $var_name = '$var_value' [$var_status]" >> "$TEMP_LOG"
+    done
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [STATE] --- END $label ---" >> "$TEMP_LOG"
+}
+
+# Logs the exit status captured from the previous command and returns it.
+# Arguments: $1 - context describing the command.
+# Returns: the captured exit status.
+log_exit_code() {
+    local code=$?
+    local context="$1"
+    if [ $code -eq 0 ]; then
+        echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] EXIT_CODE: $code (SUCCESS) - $context" >> "$TEMP_LOG"
+    else
+        echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] EXIT_CODE: $code (FAILED) - $context" >> "$TEMP_LOG"
+    fi
+    return $code
+}
+
+# Writes a visual separator and title for a major phase to TEMP_LOG.
+# Arguments: $1 - section title.
+log_header() {
+    echo -e "\n================================================================================" >> "$TEMP_LOG"
+    echo -e "   $1" >> "$TEMP_LOG"
+    echo -e "================================================================================\n" >> "$TEMP_LOG"
+}
+
+# ==============================================================================
+# 2. FORMATTING HELPERS
+# Pure helpers with no state: sizes, durations and text.
+# ==============================================================================
+
+# Formats a byte count using IEC units and a byte suffix.
+# Arguments: $1 - non-negative byte count.
+# Output: a formatted value such as "1.5KiB"; falls back to "<bytes> bytes"
+# when numfmt is unavailable or cannot format the value.
 fmt_bytes() {
     numfmt --to=iec-i --suffix=B --round=nearest --format=%.1f "$1" 2>/dev/null || echo "$1 bytes"
 }
 
-# Runs rsync with the given options plus --dry-run --stats against the empty
-# destination and prints ONLY the two summary lines (the grep drops everything else,
-# e.g. a file list if -v is ever added to the options).
-# Usage: rsync_dry_run_stats <src_dir> <rsync options...>
-rsync_dry_run_stats() {
+# Formats bytes as "N GiB" when they are a whole number of GiB, and as "N MiB" otherwise.
+# Arguments: $1 - bytes.
+format_size() {
 
-    local src="$1"
-    local rc
-
-    shift
-
-    LC_ALL=C rsync "$@" --dry-run --stats "$src"/ "$CHECK_DST_DIR"/ 2>>"$TEMP_LOG" \
-        | grep -E '^(Number of files|Total file size)'
-
-    # Return rsync's own exit status (the pipeline would return grep's).
-    # 24 = files vanished while scanning the running system: not an error.
-    rc=${PIPESTATUS[0]}
-
-    [ "$rc" -eq 24 ] && rc=0
-
-    return "$rc"
-
-}
-
-# Unmounts the space-check mounts and removes its temporary directories.
-# Returns 0 even when a mount or directory is already absent.
-space_check_cleanup() {
-    umount "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" 2>/dev/null
-    rmdir "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$CHECK_DST_DIR" "$CHECK_DIR" 2>/dev/null
-}
-
-# Logs a pre-flight space-check failure and displays its reason to the user.
-# Arguments: $1 - human-readable failure details.
-space_check_fail() {
-
-    log_error "Pre-flight space check FAILED:$1"
-
-    dialog_size 18 70
-
-    dialog --backtitle "$BACKTITLE" \
-           --title "Error" \
-           --ok-label "OK" \
-           --msgbox "\nThe space check failed for $TARGET_DISK:\n$1\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." \
-           "${DIALOG_SIZE[@]}"
-
-}
-
-# Verifies that BOOT and ROOT data fit the target partition layout before any
-# destructive operation. Mounts source partitions temporarily for rsync dry-runs.
-# Returns 0 when all requirements fit, or 1 after reporting the failure.
-check_space_requirements() {
-
-    # Tunables
-    local ROOT_USABLE_PERCENT=97                   # ext4 metadata (inode tables + journal) is ~3%
-    local ROOT_HEADROOM_BYTES=$((256 * 1048576))   # free space that must remain after the copy
-    local BOOT_USABLE_PERCENT=95                   # FAT tables + cluster rounding
-    local WASTE_PER_FILE=2048                      # average slack per regular file (half a 4KiB block)
-    local WASTE_PER_DIR=4096                       # a directory occupies at least one 4KiB block
-
-    local errors=""
-    local disk_bytes root_cap
-    local boot_stats boot_rc boot_used boot_avail
-    local src_root_bytes root_stats root_rc root_used root_files root_reg root_dirs root_waste root_need root_avail
-
-    dialog_size 7 60
-
-    # Shown right away: the first calculation (BOOT included) starts below.
-    dialog --backtitle "$BACKTITLE" \
-           --title "Wait" \
-           --infobox "\nCalculating required free space...\n\nThis may take a while. Please wait." \
-           "${DIALOG_SIZE[@]}"
-
-    log_header "PRE-FLIGHT SPACE CHECK"
-
-    # Fail loudly if called before the source partitions are known
-    if [ -z "$ACTUAL_BOOT" ] || [ -z "$ACTUAL_ROOT" ]; then
-        space_check_fail "\n• Internal error: ACTUAL_BOOT/ACTUAL_ROOT are not defined yet. Define them before calling check_space_requirements."
-        return 1
-    fi
-
-    # --- Target layout ------------------------------------------------------
-    disk_bytes=$(lsblk -b -n -d -o SIZE "$TARGET_DISK" 2>/dev/null | head -n1)
-
-    [[ "$disk_bytes" =~ ^[0-9]+$ ]] || disk_bytes=0
-
-    root_cap=$(( disk_bytes - P2_START * 512 ))
-
-    log_debug "Target disk: $disk_bytes bytes | P2_START: $P2_START sectors | target ROOT capacity: $root_cap bytes"
-
-    if [ "$root_cap" -le 0 ]; then
-        space_check_fail "\n• Target disk ($(fmt_bytes "$disk_bytes")) is too small for the partition layout (BOOT: ${BOOT_SIZE_MB}MiB)."
-        return 1
-    fi
-
-    # --- Workspace ----------------------------------------------------------
-    if ! mkdir -p "$MNT_CHECK_BOOT" "$MNT_CHECK_ROOT" "$CHECK_DST_DIR" 2>>"$TEMP_LOG"; then
-
-        space_check_fail "\n• Could not create the workspace: $CHECK_DIR"
-
-        space_check_cleanup
-
-        return 1
-
-    fi
-
-    # --- BOOT: always dry-run -----------------------------------------------
-    boot_avail=$(( BOOT_SIZE_MB * 1048576 * BOOT_USABLE_PERCENT / 100 ))
-    boot_used=""
-
-    log_debug "Mounting source BOOT: $ACTUAL_BOOT -> $MNT_CHECK_BOOT"
-
-    if mount "$ACTUAL_BOOT" "$MNT_CHECK_BOOT" >> "$TEMP_LOG" 2>&1; then
-    
-        log_debug "BOOT dry-run: rsync ${RSYNC_BOOT_OPTS[*]} --dry-run --stats $MNT_CHECK_BOOT/ $CHECK_DST_DIR/"
-    
-        boot_stats=$(rsync_dry_run_stats "$MNT_CHECK_BOOT" "${RSYNC_BOOT_OPTS[@]}")
-
-        boot_rc=$?
-  
-        if [ "$boot_rc" -ne 0 ]; then
-            log_error "BOOT dry-run failed (rsync exit code $boot_rc)."
-            boot_stats=""
-        fi
-    
-        log_debug "BOOT dry-run summary: $(echo "$boot_stats" | tr '\n' ' ')"
-    
-        boot_used=$(echo "$boot_stats" | grep '^Total file size' | tr -dc '0-9')
-    
-        umount "$MNT_CHECK_BOOT" >> "$TEMP_LOG" 2>&1
-    
-    fi
-
-    if [[ "$boot_used" =~ ^[0-9]+$ ]]; then
-
-        log_debug "BOOT: data=$boot_used bytes | usable=$boot_avail bytes"
-
-        if [ "$boot_used" -gt "$boot_avail" ]; then
-            errors+="\n• BOOT: needs $(fmt_bytes "$boot_used") (size as it will be copied), but only $(fmt_bytes "$boot_avail") is usable in the ${BOOT_SIZE_MB}MiB partition."
-        fi
-
+    if [ $(( $1 % 1073741824 )) -eq 0 ]; then
+        echo "$(( $1 / 1073741824 )) GiB"
     else
-
-        errors+="\n• BOOT: could not measure the source partition ($ACTUAL_BOOT)."
-
+        echo "$(( $1 / 1048576 )) MiB"
     fi
 
-    # --- ROOT: shortcut first, dry-run only if needed -----------------------
-    src_root_bytes=$(blockdev --getsize64 "$ACTUAL_ROOT" 2>/dev/null)
+}
 
-    if [[ "$src_root_bytes" =~ ^[0-9]+$ ]] && [ "$src_root_bytes" -le $(( root_cap - ROOT_HEADROOM_BYTES )) ]; then
+# Formats seconds as "N s" or "N min" (rounded up).
+# Arguments: $1 - seconds.
+format_duration() {
 
-        log "ROOT: the whole source partition ($src_root_bytes bytes) fits in the target ROOT ($root_cap bytes) minus headroom. Dry-run skipped."
-
+    if [ "$1" -lt 60 ]; then
+        echo "$1 s"
     else
-
-        log_debug "ROOT shortcut not applicable (source partition: ${src_root_bytes:-unknown} bytes | target ROOT: $root_cap bytes). Running rsync --dry-run."
-
-        root_used=""
-
-        log_debug "Mounting source ROOT: $ACTUAL_ROOT -> $MNT_CHECK_ROOT"
-
-        if mount "$ACTUAL_ROOT" "$MNT_CHECK_ROOT" >> "$TEMP_LOG" 2>&1; then
-
-            log_debug "ROOT dry-run: rsync ${RSYNC_ROOT_OPTS[*]} --dry-run --stats $MNT_CHECK_ROOT/ $CHECK_DST_DIR/"
-
-            root_stats=$(rsync_dry_run_stats "$MNT_CHECK_ROOT" "${RSYNC_ROOT_OPTS[@]}")
-
-            root_rc=$?
-            if [ "$root_rc" -ne 0 ]; then
-                log_error "ROOT dry-run failed (rsync exit code $root_rc)."
-                root_stats=""
-            fi            
-
-            log_debug "ROOT dry-run summary: $(echo "$root_stats" | tr '\n' ' ')"
-
-            root_used=$(echo "$root_stats" | grep '^Total file size' | tr -dc '0-9')
-
-            root_files=$(echo "$root_stats" | sed -nE 's/^Number of files: ([0-9,]+).*/\1/p' | tr -d ',')
-
-            root_reg=$(echo "$root_stats" | sed -nE 's/.*reg: ([0-9,]+).*/\1/p' | tr -d ',')
-
-            root_dirs=$(echo "$root_stats" | sed -nE 's/.*dir: ([0-9,]+).*/\1/p' | tr -d ',')
-
-            umount "$MNT_CHECK_ROOT" >> "$TEMP_LOG" 2>&1
-
-        fi
-
-        if [[ "$root_used" =~ ^[0-9]+$ ]]; then
-
-            # rsync counts bytes of data; add block rounding per file/dir (falls back to the
-            # total file count if this rsync version does not print the reg/dir breakdown)
-            root_waste=$(( ${root_reg:-${root_files:-0}} * WASTE_PER_FILE + ${root_dirs:-0} * WASTE_PER_DIR ))
-            root_need=$(( root_used + root_waste + ROOT_HEADROOM_BYTES ))
-            root_avail=$(( root_cap * ROOT_USABLE_PERCENT / 100 ))
-
-            log_debug "ROOT: data=$root_used | block allowance=$root_waste | headroom=$ROOT_HEADROOM_BYTES | need=$root_need | usable=$root_avail (bytes)"
-
-            if [ "$root_need" -gt "$root_avail" ]; then
-                errors+="\n• ROOT: needs $(fmt_bytes "$root_need") ($(fmt_bytes "$root_used") of data + $(fmt_bytes "$root_waste") block allowance + $((ROOT_HEADROOM_BYTES / 1048576))MiB free), but only $(fmt_bytes "$root_avail") is usable on the target."
-            fi
-
-        else
-        
-            errors+="\n• ROOT: could not measure the source partition ($ACTUAL_ROOT)."
-        
-        fi
-
-    fi
-
-    # --- Result -------------------------------------------------------------
-    space_check_cleanup
-
-    if [ -n "$errors" ]; then
-        space_check_fail "$errors"
-        return 1
-    fi
-
-    log "Pre-flight space check passed."
-    return 0
-
-}
-
-# ------------------------------------------------------------------------------
-# PRE-FLIGHT LAYOUT VALIDATION
-# Rejects an invalid partition layout BEFORE anything destructive happens.
-# fdisk exits 0 even when it rejects a value and re-prompts (an out-of-range first
-# sector makes it consume the following lines of the heredoc), so the values must
-# be validated here instead of being discovered after the wipe.
-#   - BOOT_SIZE_MB must be a positive integer
-#   - OFFSET_START (LINUX_START_SECTOR) must be an integer >= 2048
-#   - ENV_OFFSET must be an integer (profiles with U-Boot env injection)
-#   - the injected env image must end before the first partition starts
-# Returns 0 if valid, 1 otherwise (after showing the reason).
-# ------------------------------------------------------------------------------
-layout_check_fail() {
-
-    log_error "Pre-flight layout validation FAILED:$1"
-
-    dialog_size 15 70
-
-    dialog --backtitle "$BACKTITLE" \
-           --title "Error" \
-           --ok-label "OK" \
-           --msgbox "\nInvalid partition layout:\n$1\n\nNothing was modified.\nCheck the device profile (.conf) and the log at $TEMP_LOG." \
-           "${DIALOG_SIZE[@]}"
-
-}
-
-# Validates partition offsets, BOOT size, and optional U-Boot env-image bounds
-# before the target disk can be wiped.
-# Returns 0 for a safe layout, or 1 after displaying the validation errors.
-validate_layout() {
-
-    local errors=""
-    local env_bytes
-
-    log_header "PRE-FLIGHT LAYOUT VALIDATION"
-
-    if ! [[ "$BOOT_SIZE_MB" =~ ^[1-9][0-9]*$ ]]; then
-        errors+="\n• BOOT_SIZE_MB must be a positive integer (got '$BOOT_SIZE_MB')."
-    fi
-
-    if ! [[ "$OFFSET_START" =~ ^[0-9]+$ ]]; then
-        errors+="\n• The partition start (LINUX_START_SECTOR) must be an integer number of sectors (got '$OFFSET_START')."
-    elif [ "$OFFSET_START" -lt 2048 ]; then
-        errors+="\n• The partition start ($OFFSET_START) is below the first usable sector (2048)."
-    fi
-
-    if [ "$ENV_INJECTION" = "true" ]; then
-
-        if ! [[ "$ENV_OFFSET" =~ ^[0-9]+$ ]]; then
-
-            errors+="\n• ENV_OFFSET must be an integer number of sectors (got '$ENV_OFFSET')."
-
-        elif [[ "$OFFSET_START" =~ ^[0-9]+$ ]]; then
-
-            if [[ "$ENV_FILE" == *.gz ]]; then
-
-                if "$GZ" -t "$ENV_FILE" >> "$TEMP_LOG" 2>&1; then
-                    env_bytes=$("$GZ" -dc "$ENV_FILE" 2>>"$TEMP_LOG" | wc -c)
-                else
-                    errors+="\n• ENV_FILE failed the gzip integrity check ($ENV_FILE)."
-                    env_bytes=""
-                fi
-
-            else
-                env_bytes=$(stat -c%s "$ENV_FILE" 2>>"$TEMP_LOG")
-            fi
-
-            if [[ "$env_bytes" =~ ^[0-9]+$ ]] && [ "$env_bytes" -gt 0 ]; then
-
-                log_debug "Env image: $env_bytes bytes at sector $ENV_OFFSET | first partition starts at sector $OFFSET_START"
-
-                if [ $(( ENV_OFFSET * 512 + env_bytes )) -gt $(( OFFSET_START * 512 )) ]; then
-                    errors+="\n• The U-Boot env image (sector $ENV_OFFSET, $env_bytes bytes) overlaps the first partition (starts at sector $OFFSET_START)."
-                fi
-
-            else
-                errors+="\n• Could not read the size of the env image ($ENV_FILE)."
-            fi
-
-        fi
-
-    fi
-
-    if [ -n "$errors" ]; then
-        layout_check_fail "$errors"
-        return 1
-    fi
-
-    log "Pre-flight layout validation passed."
-    return 0
-
-}
-
-# ------------------------------------------------------------------------------
-# TARGET DISK IN-USE GUARD
-# Repartitioning a disk whose partitions are mounted (or used as swap) fails late
-# and badly: the kernel cannot re-read the new partition table (EBUSY) and mkfs
-# refuses mounted filesystems, after the wipe has already happened. These helpers
-# detect that state before anything destructive and offer to release it.
-# ------------------------------------------------------------------------------
-
-# Prints one "<mountpoint length>\t<device>\t<mountpoint>" line for every mount (or
-# active swap, which lsblk reports as [SWAP]) on the target disk and its partitions,
-# deepest mountpoint first so that nested mounts are released in the right order.
-# A device mounted in N places yields N lines. Prints nothing when the target is free.
-# util-linux older than 2.37 has no MOUNTPOINTS column and reports a single mountpoint
-# per device; ensure_target_unmounted covers that by running repeated passes.
-list_target_mounts() {
-
-    local col=MOUNTPOINT dev mps mp
-
-    LC_ALL=C lsblk -dno MOUNTPOINTS "$TARGET_DISK" &>/dev/null && col=MOUNTPOINTS
-
-    LC_ALL=C lsblk -nrp -o NAME,"$col" "$TARGET_DISK" 2>/dev/null | while read -r dev mps; do
-
-        [ -n "$mps" ] || continue
-
-        # lsblk -r escapes spaces as \x20 and separates several mountpoints with \x0a
-        while IFS= read -r mp; do
-
-            [ -n "$mp" ] && printf '%s\t%s\t%s\n' "${#mp}" "$dev" "$mp"
-
-        done <<< "$(printf '%b' "$mps")"
-
-    done | sort -t $'\t' -k1,1nr
-
-}
-
-# Prints "PID (command)" for every process holding the directory $1 or anything under
-# it: as working directory, executable, open file or memory mapping. Reads /proc
-# directly, so it works where fuser/lsof are not installed.
-# Arguments: $1 - mountpoint.
-list_mount_holders() {
-
-    local mp="$1" p
-
-    for p in /proc/[0-9]*; do
-    
-        if { readlink "$p/cwd" "$p/exe" "$p"/fd/* 2>/dev/null
-             awk '{ $1 = $2 = $3 = $4 = $5 = ""; sub(/^ +/, ""); print }' "$p/maps" 2>/dev/null
-           } | awk -v m="$mp" 'index($0, m "/") == 1 || $0 == m { found = 1; exit } END { exit !found }'; then
-    
-            printf '%s (%s)\n' "${p#/proc/}" "$(cat "$p/comm" 2>/dev/null)"
-    
-        fi
-    
-    done
-
-}
-
-# Unmounts mountpoint $2, or disables swap on device $1 when $2 is [SWAP]. Never lazy
-# or forced: that would leave the disk busy and bring back the late failures.
-# Arguments: $1 - device, $2 - mountpoint or [SWAP].
-# Sets RELEASE_ERR to the tool's error output and returns the tool's exit code.
-release_target_device() {
-
-    if [ "$2" = "[SWAP]" ]; then
-        RELEASE_ERR=$(LC_ALL=C swapoff "$1" 2>&1)
-    else
-        RELEASE_ERR=$(LC_ALL=C umount "$2" 2>&1)
+        echo "$(( ($1 + 59) / 60 )) min"
     fi
 
 }
 
-# Makes sure nothing on the target disk is mounted or in use as swap. If something is,
-# asks whether to release it. A busy mountpoint shows which processes hold it and lets
-# the user close them and retry.
-# Returns 0 when the target is free, or 1 after reporting the failure. The user choosing
-# "Exit" ends the installer with status 0, like the critical warning does.
-ensure_target_unmounted() {
-    
-    local pass n entries list line dev mp what holders holders_text
-    local -a lines
+# Formats seconds as "HH:MM:SS".
+# Arguments: $1 - seconds.
+format_hms() {
 
-    log_header "TARGET DISK MOUNT CHECK"
-
-    # One pass releases everything listed. Repeated passes are only needed with an lsblk that
-    # reports a single mountpoint per device (see list_target_mounts): a device mounted N
-    # times then needs N passes. The cap is a safety net against something that remounts as
-    # fast as it is unmounted (e.g. an automounter), not a limit on the number of mounts.
-    for ((pass = 1; pass <= 100; pass++)); do
-
-        entries=$(list_target_mounts)
-
-        if [ -z "$entries" ]; then
-            log "No mounts or swap in use on $TARGET_DISK."
-            return 0
-        fi
-
-        mapfile -t lines <<< "$entries"
-
-        if [ "$pass" -eq 1 ]; then
-
-            # The dialog shows at most 12 entries (it must fit the screen); the log gets all of them
-            list=""
-
-            n=0
-
-            log_warn "Target disk $TARGET_DISK is in use (${#lines[@]} mount(s)/swap):"
-
-            for line in "${lines[@]}"; do
-
-                IFS=$'\t' read -r _ dev mp <<< "$line"
-
-                log_warn "  $dev -> $mp"
-
-                n=$((n + 1))
-
-                [ "$n" -le 12 ] && list+="\n  $dev  ->  $mp"
-
-            done
-
-            [ "$n" -gt 12 ] && list+="\n  ... and $((n - 12)) more"
-
-            dialog_size 20 70
-
-            dialog --backtitle "$BACKTITLE" \
-                   --title "Target disk in use" \
-                   --yes-label "Unmount" \
-                   --no-label "Exit" \
-                   --yesno "\nThese are mounted or in use on $TARGET_DISK:\n$list\n\nThe disk cannot be repartitioned while it is in use.\nUnmount them now?" \
-                   "${DIALOG_SIZE[@]}"
-            
-            if [ $? -ne 0 ]; then
-                log "Installation cancelled by user: target disk in use."
-                exit 0
-            fi
-
-        fi
-
-        for line in "${lines[@]}"; do
-
-            IFS=$'\t' read -r _ dev mp <<< "$line"
-
-            what="unmount $mp"
-            [ "$mp" = "[SWAP]" ] && what="disable swap on $dev"
-
-            while true; do
-
-                log "Trying to $what"
-                release_target_device "$dev" "$mp" && break
-
-                log_warn "Failed to $what: $RELEASE_ERR"
-
-                if [ "$mp" = "[SWAP]" ]; then
-
-                    holders_text="\n\nFree up memory or stop programs, then choose Retry."
-
-                else
-
-                    holders=$(list_mount_holders "$mp" | head -n 10)
-                    [ -n "$holders" ] || holders="(none identified)"
-                    log_warn "Processes using $mp:\n$holders"
-                    holders_text="\n\nProcesses using it:\n$holders\n\nClose them (from another terminal or the desktop), then choose Retry."
-
-                fi
-
-                dialog_size 20 70
-
-                dialog --backtitle "$BACKTITLE" \
-                       --title "Cannot release $dev" \
-                       --yes-label "Retry" \
-                       --no-label "Exit" \
-                       --yesno "\nFailed to $what:\n$RELEASE_ERR$holders_text" \
-                       "${DIALOG_SIZE[@]}"
-
-                if [ $? -ne 0 ]; then
-                    log "Installation cancelled by user: could not release $dev."
-                    exit 0
-                fi
-
-            done
-    
-        done
-    
-    done
-
-    if [ -z "$(list_target_mounts)" ]; then
-        log "No mounts or swap in use on $TARGET_DISK."
-        return 0
-    fi
-
-    log_error "Could not free $TARGET_DISK from active mounts."
-    
-    dialog_size 10 60
-
-    dialog --backtitle "$BACKTITLE" \
-           --title "Error" \
-           --ok-label "OK" \
-           --msgbox "\nCould not free $TARGET_DISK from active mounts.\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." \
-           "${DIALOG_SIZE[@]}"
-    
-    return 1
+    printf '%02d:%02d:%02d' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )) $(( $1 % 60 ))
 
 }
-
-# Tells whether the DTB of the running system declares a GXBB (S905) or GXL (S905X/W/L/D) SoC,
-# the families that need the fake u-boot header (soc_fixup=gxl-).
-# Reads the "compatible" list (NUL-separated entries). An entry counts only when, once an
-# optional "amlogic," vendor prefix is removed, it is EXACTLY gxbb, gxl, meson-gxbb or meson-gxl
-# (case and spaces ignored: vendor DTs write "amlogic, Gxl"). Matching the whole entry avoids the
-# false positives of a substring search (letters inside another word, or a board of another
-# vendor that merely contains them).
-# Arguments: $1 - compatible file (/proc/device-tree/compatible on a running system).
-# Returns 0 when detected, 1 otherwise (also when the file does not exist).
-is_gxl_family() {
-
-    local dt_file="$1" entry
-
-    [ -r "$dt_file" ] || return 1
-
-    while IFS= read -r -d '' entry || [ -n "$entry" ]; do
-
-        entry=${entry,,}
-        entry=${entry// /}
-
-        case "${entry#amlogic,}" in
-            gxbb|gxl|meson-gxbb|meson-gxl) return 0 ;;
-        esac
-
-    done < "$dt_file"
-
-    return 1
-
-}
-
-# Largest disk an MBR partition table can address: 2^32 sectors x 512 bytes.
-MBR_MAX_BYTES=2199023255552            # 2 TiB: MBR addressing limit
-
-# Root of the sysfs tree. Overridable only so the functions can be tested
-# against a fake tree; always /sys in real use.
-SYSFS="${SYSFS:-/sys}"
-
-# --- small helpers ------------------------------------------------------------
-
-# ------------------------------------------------------------------------------
-# trim: strip leading and trailing whitespace from a string.
-#
-# Pure helper with no side effects (forks one sed). Whitespace inside the
-# string is kept; disk_name squeezes it separately.
-#
-# Args:     $1  text to trim
-# Output:   the trimmed text on stdout
-# Returns:  0
-# ------------------------------------------------------------------------------
-trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$1"; }
 
 # ------------------------------------------------------------------------------
 # human_size: format a byte count as a short decimal string.
@@ -857,6 +382,18 @@ human_size() {   # bytes -> "63.9 GB" (decimal units, like balenaEtcher)
 }
 
 # ------------------------------------------------------------------------------
+# trim: strip leading and trailing whitespace from a string.
+#
+# Pure helper with no side effects (forks one sed). Whitespace inside the
+# string is kept; disk_name squeezes it separately.
+#
+# Args:     $1  text to trim
+# Output:   the trimmed text on stdout
+# Returns:  0
+# ------------------------------------------------------------------------------
+trim() { sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' <<<"$1"; }
+
+# ------------------------------------------------------------------------------
 # shorten: truncate a string in the MIDDLE so both ends stay visible.
 #
 # Used for device names, where the tail is often the informative part. The
@@ -877,6 +414,425 @@ shorten() {      # shorten "text" width -> middle truncation with ASCII "..."
     keep=$(( w - 3 )); h=$(( keep / 2 )); t=$(( keep - h ))
     printf '%s...%s' "${s:0:h}" "${s: -t}"
 }
+
+# ==============================================================================
+# 3. TERMINAL AND DIALOG SIZE
+# ==============================================================================
+
+# Dialog sizing (see dialog_size). The margin leaves room for the backtitle, the shadow of the box and
+# some padding: measured with dialog, 6 rows and 8 columns leave at least one free line above and below
+# the box and three free columns at its left. The minimum keeps the result usable on a tiny terminal.
+DIALOG_MARGIN_ROWS=6
+DIALOG_MARGIN_COLS=8
+DIALOG_MIN_ROWS=10
+DIALOG_MIN_COLS=40
+DIALOG_SIZE=()
+
+# Size of the terminal, set by get_terminal_size; the fallback is used when it cannot be measured
+TERMINAL_FALLBACK_ROWS=24
+TERMINAL_FALLBACK_COLS=80
+TERMINAL_ROWS=0
+TERMINAL_COLS=0
+TERMINAL_SIZE_WARNED=0
+
+# Measures the terminal and sets TERMINAL_ROWS and TERMINAL_COLS. stty reads the terminal of stdin, and
+# /dev/tty covers a stdin that was redirected. A size is accepted only when both numbers are positive
+# (a serial console often reports 0 0). When nothing works, the fallback size is set, the failure is
+# logged (only once per run, the size is measured again at every call) and 1 is returned.
+get_terminal_size() {
+
+    local method
+    local size
+    local rows
+    local cols
+
+    for method in stty_stdin stty_tty environment; do
+
+        case "$method" in
+            stty_stdin)     size=$(stty size 2>/dev/null) ;;
+            stty_tty)       size=$( { stty size < /dev/tty; } 2>/dev/null) ;;
+            environment)    size="${LINES:-} ${COLUMNS:-}" ;;
+        esac
+
+        read -r rows cols <<< "$size"
+
+        if [[ "$rows" =~ ^[0-9]{1,6}$ && "$cols" =~ ^[0-9]{1,6}$ ]] && [ "$((10#$rows))" -gt 0 ] && [ "$((10#$cols))" -gt 0 ]; then
+
+            TERMINAL_ROWS=$(( 10#$rows ))
+            TERMINAL_COLS=$(( 10#$cols ))
+
+            return 0
+
+        fi
+
+    done
+
+    TERMINAL_ROWS=$TERMINAL_FALLBACK_ROWS
+    TERMINAL_COLS=$TERMINAL_FALLBACK_COLS
+
+    if [ "$TERMINAL_SIZE_WARNED" -eq 0 ]; then
+
+        TERMINAL_SIZE_WARNED=1
+        log_warn "Could not measure the terminal: using ${TERMINAL_ROWS}x${TERMINAL_COLS} for the size of the dialogs."
+
+    fi
+
+    return 1
+
+}
+
+# Chooses the size of a dialog from the maximum the caller wants and from the size of the terminal.
+# The terminal minus a margin (DIALOG_MARGIN_ROWS and DIALOG_MARGIN_COLS) is the largest size a dialog
+# gets. Each dimension is decided on its own:
+#   - a number that fits is kept; a number that does not fit becomes the size that fits
+#   - auto, a missing or an invalid value becomes the size that fits (an invalid one is also logged)
+#   - 0 is passed as it is: dialog sizes that dimension by itself, with no margin
+# The optional third value is the height of the list of a menu, checklist or radiolist. When the height
+# had to be reduced, the list is reduced in the same proportion (never below 1 line). With auto, the list
+# is the height of the dialog minus 8, as in the build script of Armbian; a number is also kept within it
+# when the height is auto.
+# Arguments: $1 - height; $2 - width; $3 - height of the list (optional).
+# Sets DIALOG_SIZE (array): height, width and, when a third value was given, the height of the list.
+# Use it as "${DIALOG_SIZE[@]}" right after the call.
+dialog_size() {
+
+    local -a requested=("${1:-}" "${2:-}" "${3:-}")
+    local -a names=("height" "width" "list height")
+    local -a kind=()
+    local -a value=()
+    local avail_h
+    local avail_w
+    local h
+    local w
+    local l
+    local asked
+    local i
+
+    for i in 0 1 2; do
+
+        if [ -z "${requested[i]}" ] || [ "${requested[i]}" = "auto" ]; then
+
+            kind[i]="auto"
+
+        elif [[ "${requested[i]}" =~ ^[0-9]{1,6}$ ]]; then
+
+            value[i]=$(( 10#${requested[i]} ))
+            kind[i]="num"
+            [ "${value[i]}" -eq 0 ] && kind[i]="zero"
+
+        else
+
+            kind[i]="auto"
+            log_warn "dialog_size: invalid ${names[i]} '${requested[i]}': using the calculated size."
+
+        fi
+
+    done
+
+    get_terminal_size
+
+    avail_h=$(( TERMINAL_ROWS - DIALOG_MARGIN_ROWS ))
+    avail_w=$(( TERMINAL_COLS - DIALOG_MARGIN_COLS ))
+
+    [ "$avail_h" -lt "$DIALOG_MIN_ROWS" ] && avail_h=$DIALOG_MIN_ROWS
+    [ "$avail_w" -lt "$DIALOG_MIN_COLS" ] && avail_w=$DIALOG_MIN_COLS
+
+    case "${kind[0]}" in
+        zero)   h=0 ;;
+        num)    h=${value[0]}; [ "$h" -gt "$avail_h" ] && h=$avail_h ;;
+        *)      h=$avail_h ;;
+    esac
+
+    case "${kind[1]}" in
+        zero)   w=0 ;;
+        num)    w=${value[1]}; [ "$w" -gt "$avail_w" ] && w=$avail_w ;;
+        *)      w=$avail_w ;;
+    esac
+
+    DIALOG_SIZE=("$h" "$w")
+
+    if [ "$#" -ge 3 ]; then
+
+        case "${kind[2]}" in
+
+            zero)
+
+                l=0
+                ;;
+
+            num)
+
+                l=${value[2]}
+
+                if [ "${kind[0]}" = "num" ] && [ "$h" -lt "${value[0]}" ]; then
+
+                    # The height was reduced: the list follows in the same proportion
+                    l=$(( l * h / value[0] ))
+
+                elif [ "${kind[0]}" = "auto" ] && [ "$l" -gt $(( h - 8 )) ]; then
+
+                    l=$(( h - 8 ))
+
+                fi
+
+                [ "$l" -lt 1 ] && l=1
+                ;;
+
+            *)
+
+                l=0
+
+                if [ "$h" -ne 0 ]; then
+
+                    l=$(( h - 8 ))
+                    [ "$l" -lt 1 ] && l=1
+
+                fi
+                ;;
+
+        esac
+
+        DIALOG_SIZE+=("$l")
+
+    fi
+
+    asked="'${1:-}' '${2:-}'"
+    [ "$#" -ge 3 ] && asked+=" '$3'"
+
+    log_debug "dialog_size: terminal ${TERMINAL_ROWS}x${TERMINAL_COLS}, asked $asked, result ${DIALOG_SIZE[*]}"
+
+}
+
+# ==============================================================================
+# 4. EXIT HANDLING
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# KERNEL LOG LEVEL & TRAP HANDLER
+# Saves original kernel log level to restore on exit.
+# Suppresses kernel messages (dmesg -n 1) during installation to keep UI clean.
+# Trap ensures cleanup runs on INT (Ctrl+C), TERM, or normal EXIT.
+# ------------------------------------------------------------------------------
+ORIGINAL_LOG_LEVEL=$(awk '{print $1}' /proc/sys/kernel/printk)
+
+if [ -z "$ORIGINAL_LOG_LEVEL" ]; then ORIGINAL_LOG_LEVEL=7; fi
+
+# Set by the "Exit to Shell" path: it is printed AFTER the screen is cleared, otherwise it would be erased
+EXIT_NOTE=""
+
+# Epoch seconds at the start of the session (set where the session header is written). on_exit
+# uses it to log the total time. Empty until then, so an exit before that logs nothing.
+SCRIPT_START=""
+
+# Temp file with the exit status of the wipe pipeline (PHASE 1). Declared here so on_exit can
+# remove it when the installer is interrupted while the wipe is running.
+WIPE_STATUS_FILE=""
+
+# Permanent copies of the session log. INSTALL_STARTED is set right before the first destructive step:
+# only a session that got there is kept, so cancelling at a dialog does not use up one of the slots.
+# The folder is outside /var/log on purpose: Armbian keeps /var/log in RAM and syncs it to the disk
+# without propagating deletions, which would break the limit of copies.
+INSTALL_STARTED=0
+INSTALL_LOG_DIR="/var/lib/armbian-install-amlogic/logs"
+INSTALL_LOG_KEEP=10
+INSTALL_LOG_SAVED=""
+
+# Set by the final dialog: on_exit issues the power off after the log has been saved
+POWEROFF_REQUESTED=0
+
+# ------------------------------------------------------------------------------
+# CLEANUP FUNCTION
+# Unmounts all partitions and removes temporary directories.
+# Called on exit (trap) or when an error occurs.
+# Uses lazy unmount (-l) as fallback for stubborn mounts.
+# ------------------------------------------------------------------------------
+cleanup_mounts() {
+
+    if [ -z "$WORK_DIR" ]; then return; fi
+
+    umount "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
+
+    umount -l "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null    
+
+    if [ -d "$WORK_DIR" ]; then
+        rmdir "$WORK_DIR" 2>/dev/null || rm -rf --one-file-system "$WORK_DIR" 2>/dev/null
+    fi
+
+}
+
+# Saves a copy of the session log in INSTALL_LOG_DIR and keeps only the newest INSTALL_LOG_KEEP copies.
+# Only a session that reached the first destructive step is kept (INSTALL_STARTED), so cancelling at
+# a dialog does not use up one of the slots. It is best effort and never changes the exit status.
+# The copy is written under a temporary name, flushed to the disk and compared with the original, and
+# only then renamed: a power cut leaves the whole file or none. The folder belongs to the installer:
+# once the new copy is in place, the old copies beyond the limit are removed, and so is everything
+# else in the folder that is not a regular file with the exact name pattern. Nothing is removed when
+# the copy fails, so a failure never shortens the history. The number in the name grows by one at
+# each copy, because the clock of a box without an RTC is not reliable for ordering.
+# Arguments: $1 - exit status of the installer.
+# Sets INSTALL_LOG_SAVED to the path of the copy; it stays empty when the copy could not be made.
+# Returns 1 when the copy could not be made.
+save_install_log() {
+
+    local status="$1"
+    local result
+    local pattern='^([0-9]{5})-[0-9]{8}-[0-9]{6}-(ok|failed|interrupted)\.log$'
+    local name
+    local entry
+    local number
+    local next=1
+    local final
+    local tmp
+    local i
+    local -a copies=()
+
+    [ "$INSTALL_STARTED" -eq 1 ] || return 0
+
+    # The folder is cleaned out below: refuse to touch anything that is not the folder of this installer
+    case "$INSTALL_LOG_DIR" in
+        */armbian-install-amlogic/logs) ;;
+        *) return 1 ;;
+    esac
+
+    [ -L "$INSTALL_LOG_DIR" ] && return 1
+
+    case "$status" in
+        0)              result="ok" ;;
+        129|130|143)    result="interrupted" ;;
+        *)              result="failed" ;;
+    esac
+
+    (umask 077; mkdir -p "$INSTALL_LOG_DIR" 2>/dev/null) || return 1
+
+    # A temporary file left by an interrupted copy
+    rm -f "$INSTALL_LOG_DIR"/*.tmp
+
+    # The copies that follow the naming pattern, oldest first (the number has a fixed width), and the next number
+    for name in "$INSTALL_LOG_DIR"/*.log; do
+
+        name="${name##*/}"
+
+        if [[ "$name" =~ $pattern ]] && [ -f "$INSTALL_LOG_DIR/$name" ] && [ ! -L "$INSTALL_LOG_DIR/$name" ]; then
+
+            copies+=("$name")
+            number=$(( 10#${BASH_REMATCH[1]} ))
+
+            [ "$number" -ge "$next" ] && next=$(( number + 1 ))
+
+        fi
+
+    done
+
+    [ "$next" -le 99999 ] || return 1
+
+    final="$INSTALL_LOG_DIR/$(printf '%05d' "$next")-$(date '+%Y%m%d-%H%M%S')-$result.log"
+    tmp="$final.tmp"
+
+    # Written before the copy, so that the copy says where it went
+    log "Saving this log to $final."
+
+    # fsync on the copy, then a byte-by-byte comparison with the original
+    if ! ( umask 077; dd if="$TEMP_LOG" of="$tmp" conv=fsync 2>/dev/null ) || ! cmp -s "$TEMP_LOG" "$tmp"; then
+
+        rm -f "$tmp"
+        return 1
+
+    fi
+
+    # The rename is atomic: the final name only ever points to a complete file
+    if ! mv -f "$tmp" "$final"; then
+
+        rm -f "$tmp"
+        return 1
+
+    fi
+
+    sync
+
+    INSTALL_LOG_SAVED="$final"
+
+    # Rotation: the new copy is already in place, so a failure above never shortens the history
+    copies+=("${final##*/}")
+
+    for (( i = 0; i < ${#copies[@]} - INSTALL_LOG_KEEP; i++ )); do
+
+        rm -f "$INSTALL_LOG_DIR/${copies[i]}"
+
+    done
+
+    # Everything else in the folder is not ours: stray files, anything dropped there, hidden entries,
+    # folders and links (a link is removed, never followed; a mounted filesystem is not entered)
+    while IFS= read -r -d '' entry; do
+
+        name="${entry##*/}"
+
+        if ! [[ "$name" =~ $pattern ]] || [ ! -f "$entry" ] || [ -L "$entry" ]; then
+            rm -rf --one-file-system "$entry"
+        fi
+
+    done < <(find "$INSTALL_LOG_DIR" -mindepth 1 -maxdepth 1 -print0)
+
+}
+
+# Restores the terminal and kernel log level, cleans up mounts, and exits with
+# the status that triggered the EXIT, INT, or TERM trap.
+on_exit() {
+
+    local rc=$?
+    trap - INT TERM EXIT
+    tput cnorm
+    cleanup_mounts
+
+    if [ -n "$SCRIPT_START" ]; then
+        elapsed=$(( $(date +%s) - SCRIPT_START ))
+        log "Session ended at $(date '+%d/%m/%Y %H:%M:%S'). Total time: $(format_hms "$elapsed") (exit status $rc)."
+    fi
+    
+    # The copy of the log must not be cut short by a Ctrl+C, a dropped SSH session (SIGHUP) or a
+    # SIGTERM: the signals are ignored until the process ends
+    trap '' INT TERM HUP
+    save_install_log "$rc"    
+
+    [ -n "$WIPE_STATUS_FILE" ] && rm -f "$WIPE_STATUS_FILE"
+
+    dmesg -n "$ORIGINAL_LOG_LEVEL"
+    clear
+    echo "Installation finished or interrupted."
+
+    [ -n "$EXIT_NOTE" ] && echo "$EXIT_NOTE"
+
+    # Where the log of this session is
+    if [ -n "$INSTALL_LOG_SAVED" ]; then
+        echo "Log saved to $INSTALL_LOG_SAVED"
+    elif [ "$INSTALL_STARTED" -eq 1 ]; then
+        echo "WARNING: the log could not be saved. The copy in $TEMP_LOG is lost when the system restarts."
+    elif [ "$rc" -ne 0 ]; then
+        echo "Log of this session: $TEMP_LOG (kept until the system restarts)."
+    fi    
+
+    # Last step: the log is already on the disk when the system goes down
+    [ "$POWEROFF_REQUESTED" -eq 1 ] && poweroff
+
+    exit "$rc"
+
+}
+
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+dmesg -n 1
+
+# ==============================================================================
+# 5. DISK SELECTION
+# ==============================================================================
+
+# Largest disk an MBR partition table can address: 2^32 sectors x 512 bytes.
+MBR_MAX_BYTES=2199023255552            # 2 TiB: MBR addressing limit
+
+# Root of the sysfs tree. Overridable only so the functions can be tested
+# against a fake tree; always /sys in real use.
+SYSFS="${SYSFS:-/sys}"
 
 # --- device information ---------------------------------------------------------
 
@@ -1255,6 +1211,564 @@ select_target_disk() {   # sets TARGET_DISK; returns 1 if cancelled or nothing t
 
 }
 
+# ==============================================================================
+# 6. PRE-FLIGHT CHECKS
+# Run in this order before anything destructive: layout, then space.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# PRE-FLIGHT LAYOUT VALIDATION
+# Rejects an invalid partition layout BEFORE anything destructive happens.
+# fdisk exits 0 even when it rejects a value and re-prompts (an out-of-range first
+# sector makes it consume the following lines of the heredoc), so the values must
+# be validated here instead of being discovered after the wipe.
+#   - BOOT_SIZE_MB must be a positive integer
+#   - OFFSET_START (LINUX_START_SECTOR) must be an integer >= 2048
+#   - ENV_OFFSET must be an integer (profiles with U-Boot env injection)
+#   - the injected env image must end before the first partition starts
+# Returns 0 if valid, 1 otherwise (after showing the reason).
+# ------------------------------------------------------------------------------
+layout_check_fail() {
+
+    log_error "Pre-flight layout validation FAILED:$1"
+
+    dialog_size 15 70
+
+    dialog --backtitle "$BACKTITLE" \
+           --title "Error" \
+           --ok-label "OK" \
+           --msgbox "\nInvalid partition layout:\n$1\n\nNothing was modified.\nCheck the device profile (.conf) and the log at $TEMP_LOG." \
+           "${DIALOG_SIZE[@]}"
+
+}
+
+# Validates partition offsets, BOOT size, and optional U-Boot env-image bounds
+# before the target disk can be wiped.
+# Returns 0 for a safe layout, or 1 after displaying the validation errors.
+validate_layout() {
+
+    local errors=""
+    local env_bytes
+
+    log_header "PRE-FLIGHT LAYOUT VALIDATION"
+
+    if ! [[ "$BOOT_SIZE_MB" =~ ^[1-9][0-9]*$ ]]; then
+        errors+="\n• BOOT_SIZE_MB must be a positive integer (got '$BOOT_SIZE_MB')."
+    fi
+
+    if ! [[ "$OFFSET_START" =~ ^[0-9]+$ ]]; then
+        errors+="\n• The partition start (LINUX_START_SECTOR) must be an integer number of sectors (got '$OFFSET_START')."
+    elif [ "$OFFSET_START" -lt 2048 ]; then
+        errors+="\n• The partition start ($OFFSET_START) is below the first usable sector (2048)."
+    fi
+
+    if [ "$ENV_INJECTION" = "true" ]; then
+
+        if ! [[ "$ENV_OFFSET" =~ ^[0-9]+$ ]]; then
+
+            errors+="\n• ENV_OFFSET must be an integer number of sectors (got '$ENV_OFFSET')."
+
+        elif [[ "$OFFSET_START" =~ ^[0-9]+$ ]]; then
+
+            if [[ "$ENV_FILE" == *.gz ]]; then
+
+                if "$GZ" -t "$ENV_FILE" >> "$TEMP_LOG" 2>&1; then
+                    env_bytes=$("$GZ" -dc "$ENV_FILE" 2>>"$TEMP_LOG" | wc -c)
+                else
+                    errors+="\n• ENV_FILE failed the gzip integrity check ($ENV_FILE)."
+                    env_bytes=""
+                fi
+
+            else
+                env_bytes=$(stat -c%s "$ENV_FILE" 2>>"$TEMP_LOG")
+            fi
+
+            if [[ "$env_bytes" =~ ^[0-9]+$ ]] && [ "$env_bytes" -gt 0 ]; then
+
+                log_debug "Env image: $env_bytes bytes at sector $ENV_OFFSET | first partition starts at sector $OFFSET_START"
+
+                if [ $(( ENV_OFFSET * 512 + env_bytes )) -gt $(( OFFSET_START * 512 )) ]; then
+                    errors+="\n• The U-Boot env image (sector $ENV_OFFSET, $env_bytes bytes) overlaps the first partition (starts at sector $OFFSET_START)."
+                fi
+
+            else
+                errors+="\n• Could not read the size of the env image ($ENV_FILE)."
+            fi
+
+        fi
+
+    fi
+
+    if [ -n "$errors" ]; then
+        layout_check_fail "$errors"
+        return 1
+    fi
+
+    log "Pre-flight layout validation passed."
+    return 0
+
+}
+
+# ------------------------------------------------------------------------------
+# PRE-FLIGHT SPACE CHECK
+# Verifies, BEFORE any destructive operation, that the data to be copied fits in
+# the target layout: [OFFSET_START][BOOT][ROOT = remaining space].
+#
+#   BOOT: always measured with rsync --dry-run (RSYNC_BOOT_OPTS). There is no
+#         shortcut because -L can copy symlinked content more than once, so the
+#         size of the source partition is not an upper bound.
+#   ROOT: 1) shortcut: if the WHOLE source ROOT partition fits in the target
+#            ROOT minus the headroom, the data fits for sure and the file tree
+#            is never read.
+#         2) otherwise rsync --dry-run (RSYNC_ROOT_OPTS) measures the real cost.
+#
+# Both dry-runs read the source partitions mounted on their own (MNT_CHECK_*),
+# exactly like PHASE 3 mounts them, so the file tree is the one the real copy
+# will see (no submounts of the running system).
+#
+# rsync reports bytes of data, not disk blocks. For ROOT an allowance per file
+# and per directory is added for block rounding; ext4 metadata is covered by
+# treating only part of the partition as usable.
+#
+# Globals used: TARGET_DISK P2_START BOOT_SIZE_MB ACTUAL_BOOT ACTUAL_ROOT
+#               CHECK_DIR MNT_CHECK_BOOT MNT_CHECK_ROOT CHECK_DST_DIR
+#               RSYNC_BOOT_OPTS RSYNC_ROOT_OPTS BACKTITLE TEMP_LOG
+# Returns 0 if everything fits, 1 otherwise (after showing the reason).
+# ------------------------------------------------------------------------------
+
+# Runs rsync with the given options plus --dry-run --stats against the empty
+# destination and prints ONLY the two summary lines (the grep drops everything else,
+# e.g. a file list if -v is ever added to the options).
+# Usage: rsync_dry_run_stats <src_dir> <rsync options...>
+rsync_dry_run_stats() {
+
+    local src="$1"
+    local rc
+
+    shift
+
+    LC_ALL=C rsync "$@" --dry-run --stats "$src"/ "$CHECK_DST_DIR"/ 2>>"$TEMP_LOG" \
+        | grep -E '^(Number of files|Total file size)'
+
+    # Return rsync's own exit status (the pipeline would return grep's).
+    # 24 = files vanished while scanning the running system: not an error.
+    rc=${PIPESTATUS[0]}
+
+    [ "$rc" -eq 24 ] && rc=0
+
+    return "$rc"
+
+}
+
+# Unmounts the space-check mounts and removes its temporary directories.
+# Returns 0 even when a mount or directory is already absent.
+space_check_cleanup() {
+    umount "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" 2>/dev/null
+    rmdir "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$CHECK_DST_DIR" "$CHECK_DIR" 2>/dev/null
+}
+
+# Logs a pre-flight space-check failure and displays its reason to the user.
+# Arguments: $1 - human-readable failure details.
+space_check_fail() {
+
+    log_error "Pre-flight space check FAILED:$1"
+
+    dialog_size 18 70
+
+    dialog --backtitle "$BACKTITLE" \
+           --title "Error" \
+           --ok-label "OK" \
+           --msgbox "\nThe space check failed for $TARGET_DISK:\n$1\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." \
+           "${DIALOG_SIZE[@]}"
+
+}
+
+# Verifies that BOOT and ROOT data fit the target partition layout before any
+# destructive operation. Mounts source partitions temporarily for rsync dry-runs.
+# Returns 0 when all requirements fit, or 1 after reporting the failure.
+check_space_requirements() {
+
+    # Tunables
+    local ROOT_USABLE_PERCENT=97                   # ext4 metadata (inode tables + journal) is ~3%
+    local ROOT_HEADROOM_BYTES=$((256 * 1048576))   # free space that must remain after the copy
+    local BOOT_USABLE_PERCENT=95                   # FAT tables + cluster rounding
+    local WASTE_PER_FILE=2048                      # average slack per regular file (half a 4KiB block)
+    local WASTE_PER_DIR=4096                       # a directory occupies at least one 4KiB block
+
+    local errors=""
+    local disk_bytes root_cap
+    local boot_stats boot_rc boot_used boot_avail
+    local src_root_bytes root_stats root_rc root_used root_files root_reg root_dirs root_waste root_need root_avail
+
+    dialog_size 7 60
+
+    # Shown right away: the first calculation (BOOT included) starts below.
+    dialog --backtitle "$BACKTITLE" \
+           --title "Wait" \
+           --infobox "\nCalculating required free space...\n\nThis may take a while. Please wait." \
+           "${DIALOG_SIZE[@]}"
+
+    log_header "PRE-FLIGHT SPACE CHECK"
+
+    # Fail loudly if called before the source partitions are known
+    if [ -z "$ACTUAL_BOOT" ] || [ -z "$ACTUAL_ROOT" ]; then
+        space_check_fail "\n• Internal error: ACTUAL_BOOT/ACTUAL_ROOT are not defined yet. Define them before calling check_space_requirements."
+        return 1
+    fi
+
+    # --- Target layout ------------------------------------------------------
+    disk_bytes=$(lsblk -b -n -d -o SIZE "$TARGET_DISK" 2>/dev/null | head -n1)
+
+    [[ "$disk_bytes" =~ ^[0-9]+$ ]] || disk_bytes=0
+
+    root_cap=$(( disk_bytes - P2_START * 512 ))
+
+    log_debug "Target disk: $disk_bytes bytes | P2_START: $P2_START sectors | target ROOT capacity: $root_cap bytes"
+
+    if [ "$root_cap" -le 0 ]; then
+        space_check_fail "\n• Target disk ($(fmt_bytes "$disk_bytes")) is too small for the partition layout (BOOT: ${BOOT_SIZE_MB}MiB)."
+        return 1
+    fi
+
+    # --- Workspace ----------------------------------------------------------
+    if ! mkdir -p "$MNT_CHECK_BOOT" "$MNT_CHECK_ROOT" "$CHECK_DST_DIR" 2>>"$TEMP_LOG"; then
+
+        space_check_fail "\n• Could not create the workspace: $CHECK_DIR"
+
+        space_check_cleanup
+
+        return 1
+
+    fi
+
+    # --- BOOT: always dry-run -----------------------------------------------
+    boot_avail=$(( BOOT_SIZE_MB * 1048576 * BOOT_USABLE_PERCENT / 100 ))
+    boot_used=""
+
+    log_debug "Mounting source BOOT: $ACTUAL_BOOT -> $MNT_CHECK_BOOT"
+
+    if mount "$ACTUAL_BOOT" "$MNT_CHECK_BOOT" >> "$TEMP_LOG" 2>&1; then
+    
+        log_debug "BOOT dry-run: rsync ${RSYNC_BOOT_OPTS[*]} --dry-run --stats $MNT_CHECK_BOOT/ $CHECK_DST_DIR/"
+    
+        boot_stats=$(rsync_dry_run_stats "$MNT_CHECK_BOOT" "${RSYNC_BOOT_OPTS[@]}")
+
+        boot_rc=$?
+  
+        if [ "$boot_rc" -ne 0 ]; then
+            log_error "BOOT dry-run failed (rsync exit code $boot_rc)."
+            boot_stats=""
+        fi
+    
+        log_debug "BOOT dry-run summary: $(echo "$boot_stats" | tr '\n' ' ')"
+    
+        boot_used=$(echo "$boot_stats" | grep '^Total file size' | tr -dc '0-9')
+    
+        umount "$MNT_CHECK_BOOT" >> "$TEMP_LOG" 2>&1
+    
+    fi
+
+    if [[ "$boot_used" =~ ^[0-9]+$ ]]; then
+
+        log_debug "BOOT: data=$boot_used bytes | usable=$boot_avail bytes"
+
+        if [ "$boot_used" -gt "$boot_avail" ]; then
+            errors+="\n• BOOT: needs $(fmt_bytes "$boot_used") (size as it will be copied), but only $(fmt_bytes "$boot_avail") is usable in the ${BOOT_SIZE_MB}MiB partition."
+        fi
+
+    else
+
+        errors+="\n• BOOT: could not measure the source partition ($ACTUAL_BOOT)."
+
+    fi
+
+    # --- ROOT: shortcut first, dry-run only if needed -----------------------
+    src_root_bytes=$(blockdev --getsize64 "$ACTUAL_ROOT" 2>/dev/null)
+
+    if [[ "$src_root_bytes" =~ ^[0-9]+$ ]] && [ "$src_root_bytes" -le $(( root_cap - ROOT_HEADROOM_BYTES )) ]; then
+
+        log "ROOT: the whole source partition ($src_root_bytes bytes) fits in the target ROOT ($root_cap bytes) minus headroom. Dry-run skipped."
+
+    else
+
+        log_debug "ROOT shortcut not applicable (source partition: ${src_root_bytes:-unknown} bytes | target ROOT: $root_cap bytes). Running rsync --dry-run."
+
+        root_used=""
+
+        log_debug "Mounting source ROOT: $ACTUAL_ROOT -> $MNT_CHECK_ROOT"
+
+        if mount "$ACTUAL_ROOT" "$MNT_CHECK_ROOT" >> "$TEMP_LOG" 2>&1; then
+
+            log_debug "ROOT dry-run: rsync ${RSYNC_ROOT_OPTS[*]} --dry-run --stats $MNT_CHECK_ROOT/ $CHECK_DST_DIR/"
+
+            root_stats=$(rsync_dry_run_stats "$MNT_CHECK_ROOT" "${RSYNC_ROOT_OPTS[@]}")
+
+            root_rc=$?
+            if [ "$root_rc" -ne 0 ]; then
+                log_error "ROOT dry-run failed (rsync exit code $root_rc)."
+                root_stats=""
+            fi            
+
+            log_debug "ROOT dry-run summary: $(echo "$root_stats" | tr '\n' ' ')"
+
+            root_used=$(echo "$root_stats" | grep '^Total file size' | tr -dc '0-9')
+
+            root_files=$(echo "$root_stats" | sed -nE 's/^Number of files: ([0-9,]+).*/\1/p' | tr -d ',')
+
+            root_reg=$(echo "$root_stats" | sed -nE 's/.*reg: ([0-9,]+).*/\1/p' | tr -d ',')
+
+            root_dirs=$(echo "$root_stats" | sed -nE 's/.*dir: ([0-9,]+).*/\1/p' | tr -d ',')
+
+            umount "$MNT_CHECK_ROOT" >> "$TEMP_LOG" 2>&1
+
+        fi
+
+        if [[ "$root_used" =~ ^[0-9]+$ ]]; then
+
+            # rsync counts bytes of data; add block rounding per file/dir (falls back to the
+            # total file count if this rsync version does not print the reg/dir breakdown)
+            root_waste=$(( ${root_reg:-${root_files:-0}} * WASTE_PER_FILE + ${root_dirs:-0} * WASTE_PER_DIR ))
+            root_need=$(( root_used + root_waste + ROOT_HEADROOM_BYTES ))
+            root_avail=$(( root_cap * ROOT_USABLE_PERCENT / 100 ))
+
+            log_debug "ROOT: data=$root_used | block allowance=$root_waste | headroom=$ROOT_HEADROOM_BYTES | need=$root_need | usable=$root_avail (bytes)"
+
+            if [ "$root_need" -gt "$root_avail" ]; then
+                errors+="\n• ROOT: needs $(fmt_bytes "$root_need") ($(fmt_bytes "$root_used") of data + $(fmt_bytes "$root_waste") block allowance + $((ROOT_HEADROOM_BYTES / 1048576))MiB free), but only $(fmt_bytes "$root_avail") is usable on the target."
+            fi
+
+        else
+        
+            errors+="\n• ROOT: could not measure the source partition ($ACTUAL_ROOT)."
+        
+        fi
+
+    fi
+
+    # --- Result -------------------------------------------------------------
+    space_check_cleanup
+
+    if [ -n "$errors" ]; then
+        space_check_fail "$errors"
+        return 1
+    fi
+
+    log "Pre-flight space check passed."
+    return 0
+
+}
+
+# ==============================================================================
+# 7. TARGET DISK IN-USE GUARD
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# TARGET DISK IN-USE GUARD
+# Repartitioning a disk whose partitions are mounted (or used as swap) fails late
+# and badly: the kernel cannot re-read the new partition table (EBUSY) and mkfs
+# refuses mounted filesystems, after the wipe has already happened. These helpers
+# detect that state before anything destructive and offer to release it.
+# ------------------------------------------------------------------------------
+
+# Prints one "<mountpoint length>\t<device>\t<mountpoint>" line for every mount (or
+# active swap, which lsblk reports as [SWAP]) on the target disk and its partitions,
+# deepest mountpoint first so that nested mounts are released in the right order.
+# A device mounted in N places yields N lines. Prints nothing when the target is free.
+# util-linux older than 2.37 has no MOUNTPOINTS column and reports a single mountpoint
+# per device; ensure_target_unmounted covers that by running repeated passes.
+list_target_mounts() {
+
+    local col=MOUNTPOINT dev mps mp
+
+    LC_ALL=C lsblk -dno MOUNTPOINTS "$TARGET_DISK" &>/dev/null && col=MOUNTPOINTS
+
+    LC_ALL=C lsblk -nrp -o NAME,"$col" "$TARGET_DISK" 2>/dev/null | while read -r dev mps; do
+
+        [ -n "$mps" ] || continue
+
+        # lsblk -r escapes spaces as \x20 and separates several mountpoints with \x0a
+        while IFS= read -r mp; do
+
+            [ -n "$mp" ] && printf '%s\t%s\t%s\n' "${#mp}" "$dev" "$mp"
+
+        done <<< "$(printf '%b' "$mps")"
+
+    done | sort -t $'\t' -k1,1nr
+
+}
+
+# Prints "PID (command)" for every process holding the directory $1 or anything under
+# it: as working directory, executable, open file or memory mapping. Reads /proc
+# directly, so it works where fuser/lsof are not installed.
+# Arguments: $1 - mountpoint.
+list_mount_holders() {
+
+    local mp="$1" p
+
+    for p in /proc/[0-9]*; do
+    
+        if { readlink "$p/cwd" "$p/exe" "$p"/fd/* 2>/dev/null
+             awk '{ $1 = $2 = $3 = $4 = $5 = ""; sub(/^ +/, ""); print }' "$p/maps" 2>/dev/null
+           } | awk -v m="$mp" 'index($0, m "/") == 1 || $0 == m { found = 1; exit } END { exit !found }'; then
+    
+            printf '%s (%s)\n' "${p#/proc/}" "$(cat "$p/comm" 2>/dev/null)"
+    
+        fi
+    
+    done
+
+}
+
+# Unmounts mountpoint $2, or disables swap on device $1 when $2 is [SWAP]. Never lazy
+# or forced: that would leave the disk busy and bring back the late failures.
+# Arguments: $1 - device, $2 - mountpoint or [SWAP].
+# Sets RELEASE_ERR to the tool's error output and returns the tool's exit code.
+release_target_device() {
+
+    if [ "$2" = "[SWAP]" ]; then
+        RELEASE_ERR=$(LC_ALL=C swapoff "$1" 2>&1)
+    else
+        RELEASE_ERR=$(LC_ALL=C umount "$2" 2>&1)
+    fi
+
+}
+
+# Makes sure nothing on the target disk is mounted or in use as swap. If something is,
+# asks whether to release it. A busy mountpoint shows which processes hold it and lets
+# the user close them and retry.
+# Returns 0 when the target is free, or 1 after reporting the failure. The user choosing
+# "Exit" ends the installer with status 0, like the critical warning does.
+ensure_target_unmounted() {
+    
+    local pass n entries list line dev mp what holders holders_text
+    local -a lines
+
+    log_header "TARGET DISK MOUNT CHECK"
+
+    # One pass releases everything listed. Repeated passes are only needed with an lsblk that
+    # reports a single mountpoint per device (see list_target_mounts): a device mounted N
+    # times then needs N passes. The cap is a safety net against something that remounts as
+    # fast as it is unmounted (e.g. an automounter), not a limit on the number of mounts.
+    for ((pass = 1; pass <= 100; pass++)); do
+
+        entries=$(list_target_mounts)
+
+        if [ -z "$entries" ]; then
+            log "No mounts or swap in use on $TARGET_DISK."
+            return 0
+        fi
+
+        mapfile -t lines <<< "$entries"
+
+        if [ "$pass" -eq 1 ]; then
+
+            # The dialog shows at most 12 entries (it must fit the screen); the log gets all of them
+            list=""
+
+            n=0
+
+            log_warn "Target disk $TARGET_DISK is in use (${#lines[@]} mount(s)/swap):"
+
+            for line in "${lines[@]}"; do
+
+                IFS=$'\t' read -r _ dev mp <<< "$line"
+
+                log_warn "  $dev -> $mp"
+
+                n=$((n + 1))
+
+                [ "$n" -le 12 ] && list+="\n  $dev  ->  $mp"
+
+            done
+
+            [ "$n" -gt 12 ] && list+="\n  ... and $((n - 12)) more"
+
+            dialog_size 20 70
+
+            dialog --backtitle "$BACKTITLE" \
+                   --title "Target disk in use" \
+                   --yes-label "Unmount" \
+                   --no-label "Exit" \
+                   --yesno "\nThese are mounted or in use on $TARGET_DISK:\n$list\n\nThe disk cannot be repartitioned while it is in use.\nUnmount them now?" \
+                   "${DIALOG_SIZE[@]}"
+            
+            if [ $? -ne 0 ]; then
+                log "Installation cancelled by user: target disk in use."
+                exit 0
+            fi
+
+        fi
+
+        for line in "${lines[@]}"; do
+
+            IFS=$'\t' read -r _ dev mp <<< "$line"
+
+            what="unmount $mp"
+            [ "$mp" = "[SWAP]" ] && what="disable swap on $dev"
+
+            while true; do
+
+                log "Trying to $what"
+                release_target_device "$dev" "$mp" && break
+
+                log_warn "Failed to $what: $RELEASE_ERR"
+
+                if [ "$mp" = "[SWAP]" ]; then
+
+                    holders_text="\n\nFree up memory or stop programs, then choose Retry."
+
+                else
+
+                    holders=$(list_mount_holders "$mp" | head -n 10)
+                    [ -n "$holders" ] || holders="(none identified)"
+                    log_warn "Processes using $mp:\n$holders"
+                    holders_text="\n\nProcesses using it:\n$holders\n\nClose them (from another terminal or the desktop), then choose Retry."
+
+                fi
+
+                dialog_size 20 70
+
+                dialog --backtitle "$BACKTITLE" \
+                       --title "Cannot release $dev" \
+                       --yes-label "Retry" \
+                       --no-label "Exit" \
+                       --yesno "\nFailed to $what:\n$RELEASE_ERR$holders_text" \
+                       "${DIALOG_SIZE[@]}"
+
+                if [ $? -ne 0 ]; then
+                    log "Installation cancelled by user: could not release $dev."
+                    exit 0
+                fi
+
+            done
+    
+        done
+    
+    done
+
+    if [ -z "$(list_target_mounts)" ]; then
+        log "No mounts or swap in use on $TARGET_DISK."
+        return 0
+    fi
+
+    log_error "Could not free $TARGET_DISK from active mounts."
+    
+    dialog_size 10 60
+
+    dialog --backtitle "$BACKTITLE" \
+           --title "Error" \
+           --ok-label "OK" \
+           --msgbox "\nCould not free $TARGET_DISK from active mounts.\n\nNothing was modified.\nCheck the log at $TEMP_LOG for details." \
+           "${DIALOG_SIZE[@]}"
+    
+    return 1
+
+}
+
+# ==============================================================================
+# 8. DISK WIPE
+# ==============================================================================
+
 # ------------------------------------------------------------------------------
 # WIPE MODES
 # The user picks the mode BEFORE the critical warning (choose_wipe_mode), so nothing touches the
@@ -1325,38 +1839,6 @@ wipe_fast_method() {
         echo "discard"
     else
         echo "none"
-    fi
-
-}
-
-# Formats seconds as "N s" or "N min" (rounded up).
-# Arguments: $1 - seconds.
-format_duration() {
-
-    if [ "$1" -lt 60 ]; then
-        echo "$1 s"
-    else
-        echo "$(( ($1 + 59) / 60 )) min"
-    fi
-
-}
-
-# Formats seconds as "HH:MM:SS".
-# Arguments: $1 - seconds.
-format_hms() {
-
-    printf '%02d:%02d:%02d' $(( $1 / 3600 )) $(( $1 % 3600 / 60 )) $(( $1 % 60 ))
-
-}
-
-# Formats bytes as "N GiB" when they are a whole number of GiB, and as "N MiB" otherwise.
-# Arguments: $1 - bytes.
-format_size() {
-
-    if [ $(( $1 % 1073741824 )) -eq 0 ]; then
-        echo "$(( $1 / 1073741824 )) GiB"
-    else
-        echo "$(( $1 / 1048576 )) MiB"
     fi
 
 }
@@ -1685,456 +2167,44 @@ wipe_dd_auto() {
 
 }
 
-# ------------------------------------------------------------------------------
-# KERNEL LOG LEVEL & TRAP HANDLER
-# Saves original kernel log level to restore on exit.
-# Suppresses kernel messages (dmesg -n 1) during installation to keep UI clean.
-# Trap ensures cleanup runs on INT (Ctrl+C), TERM, or normal EXIT.
-# ------------------------------------------------------------------------------
-ORIGINAL_LOG_LEVEL=$(awk '{print $1}' /proc/sys/kernel/printk)
-
-if [ -z "$ORIGINAL_LOG_LEVEL" ]; then ORIGINAL_LOG_LEVEL=7; fi
-
-# Set by the "Exit to Shell" path: it is printed AFTER the screen is cleared, otherwise it would be erased
-EXIT_NOTE=""
-
-# Epoch seconds at the start of the session (set where the session header is written). on_exit
-# uses it to log the total time. Empty until then, so an exit before that logs nothing.
-SCRIPT_START=""
-
-# Temp file with the exit status of the wipe pipeline (PHASE 1). Declared here so on_exit can
-# remove it when the installer is interrupted while the wipe is running.
-WIPE_STATUS_FILE=""
-
-# Permanent copies of the session log. INSTALL_STARTED is set right before the first destructive step:
-# only a session that got there is kept, so cancelling at a dialog does not use up one of the slots.
-# The folder is outside /var/log on purpose: Armbian keeps /var/log in RAM and syncs it to the disk
-# without propagating deletions, which would break the limit of copies.
-INSTALL_STARTED=0
-INSTALL_LOG_DIR="/var/lib/armbian-install-amlogic/logs"
-INSTALL_LOG_KEEP=10
-INSTALL_LOG_SAVED=""
-
-# Set by the final dialog: on_exit issues the power off after the log has been saved
-POWEROFF_REQUESTED=0
-
-# Saves a copy of the session log in INSTALL_LOG_DIR and keeps only the newest INSTALL_LOG_KEEP copies.
-# Only a session that reached the first destructive step is kept (INSTALL_STARTED), so cancelling at
-# a dialog does not use up one of the slots. It is best effort and never changes the exit status.
-# The copy is written under a temporary name, flushed to the disk and compared with the original, and
-# only then renamed: a power cut leaves the whole file or none. The folder belongs to the installer:
-# once the new copy is in place, the old copies beyond the limit are removed, and so is everything
-# else in the folder that is not a regular file with the exact name pattern. Nothing is removed when
-# the copy fails, so a failure never shortens the history. The number in the name grows by one at
-# each copy, because the clock of a box without an RTC is not reliable for ordering.
-# Arguments: $1 - exit status of the installer.
-# Sets INSTALL_LOG_SAVED to the path of the copy; it stays empty when the copy could not be made.
-# Returns 1 when the copy could not be made.
-save_install_log() {
-
-    local status="$1"
-    local result
-    local pattern='^([0-9]{5})-[0-9]{8}-[0-9]{6}-(ok|failed|interrupted)\.log$'
-    local name
-    local entry
-    local number
-    local next=1
-    local final
-    local tmp
-    local i
-    local -a copies=()
-
-    [ "$INSTALL_STARTED" -eq 1 ] || return 0
-
-    # The folder is cleaned out below: refuse to touch anything that is not the folder of this installer
-    case "$INSTALL_LOG_DIR" in
-        */armbian-install-amlogic/logs) ;;
-        *) return 1 ;;
-    esac
-
-    [ -L "$INSTALL_LOG_DIR" ] && return 1
-
-    case "$status" in
-        0)              result="ok" ;;
-        129|130|143)    result="interrupted" ;;
-        *)              result="failed" ;;
-    esac
-
-    (umask 077; mkdir -p "$INSTALL_LOG_DIR" 2>/dev/null) || return 1
-
-    # A temporary file left by an interrupted copy
-    rm -f "$INSTALL_LOG_DIR"/*.tmp
-
-    # The copies that follow the naming pattern, oldest first (the number has a fixed width), and the next number
-    for name in "$INSTALL_LOG_DIR"/*.log; do
-
-        name="${name##*/}"
-
-        if [[ "$name" =~ $pattern ]] && [ -f "$INSTALL_LOG_DIR/$name" ] && [ ! -L "$INSTALL_LOG_DIR/$name" ]; then
-
-            copies+=("$name")
-            number=$(( 10#${BASH_REMATCH[1]} ))
-
-            [ "$number" -ge "$next" ] && next=$(( number + 1 ))
-
-        fi
-
-    done
-
-    [ "$next" -le 99999 ] || return 1
-
-    final="$INSTALL_LOG_DIR/$(printf '%05d' "$next")-$(date '+%Y%m%d-%H%M%S')-$result.log"
-    tmp="$final.tmp"
-
-    # Written before the copy, so that the copy says where it went
-    log "Saving this log to $final."
-
-    # fsync on the copy, then a byte-by-byte comparison with the original
-    if ! ( umask 077; dd if="$TEMP_LOG" of="$tmp" conv=fsync 2>/dev/null ) || ! cmp -s "$TEMP_LOG" "$tmp"; then
-
-        rm -f "$tmp"
-        return 1
-
-    fi
-
-    # The rename is atomic: the final name only ever points to a complete file
-    if ! mv -f "$tmp" "$final"; then
-
-        rm -f "$tmp"
-        return 1
-
-    fi
-
-    sync
-
-    INSTALL_LOG_SAVED="$final"
-
-    # Rotation: the new copy is already in place, so a failure above never shortens the history
-    copies+=("${final##*/}")
-
-    for (( i = 0; i < ${#copies[@]} - INSTALL_LOG_KEEP; i++ )); do
-
-        rm -f "$INSTALL_LOG_DIR/${copies[i]}"
-
-    done
-
-    # Everything else in the folder is not ours: stray files, anything dropped there, hidden entries,
-    # folders and links (a link is removed, never followed; a mounted filesystem is not entered)
-    while IFS= read -r -d '' entry; do
-
-        name="${entry##*/}"
-
-        if ! [[ "$name" =~ $pattern ]] || [ ! -f "$entry" ] || [ -L "$entry" ]; then
-            rm -rf --one-file-system "$entry"
-        fi
-
-    done < <(find "$INSTALL_LOG_DIR" -mindepth 1 -maxdepth 1 -print0)
-
-}
-
-# Restores the terminal and kernel log level, cleans up mounts, and exits with
-# the status that triggered the EXIT, INT, or TERM trap.
-on_exit() {
-
-    local rc=$?
-    trap - INT TERM EXIT
-    tput cnorm
-    cleanup_mounts
-
-    if [ -n "$SCRIPT_START" ]; then
-        elapsed=$(( $(date +%s) - SCRIPT_START ))
-        log "Session ended at $(date '+%d/%m/%Y %H:%M:%S'). Total time: $(format_hms "$elapsed") (exit status $rc)."
-    fi
-    
-    # The copy of the log must not be cut short by a Ctrl+C, a dropped SSH session (SIGHUP) or a
-    # SIGTERM: the signals are ignored until the process ends
-    trap '' INT TERM HUP
-    save_install_log "$rc"    
-
-    [ -n "$WIPE_STATUS_FILE" ] && rm -f "$WIPE_STATUS_FILE"
-
-    dmesg -n "$ORIGINAL_LOG_LEVEL"
-    clear
-    echo "Installation finished or interrupted."
-
-    [ -n "$EXIT_NOTE" ] && echo "$EXIT_NOTE"
-
-    # Where the log of this session is
-    if [ -n "$INSTALL_LOG_SAVED" ]; then
-        echo "Log saved to $INSTALL_LOG_SAVED"
-    elif [ "$INSTALL_STARTED" -eq 1 ]; then
-        echo "WARNING: the log could not be saved. The copy in $TEMP_LOG is lost when the system restarts."
-    elif [ "$rc" -ne 0 ]; then
-        echo "Log of this session: $TEMP_LOG (kept until the system restarts)."
-    fi    
-
-    # Last step: the log is already on the disk when the system goes down
-    [ "$POWEROFF_REQUESTED" -eq 1 ] && poweroff
-
-    exit "$rc"
-
-}
-
-trap on_exit EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-dmesg -n 1
-
-# ------------------------------------------------------------------------------
-# LOGGING FUNCTIONS
-# All operations are logged to a temporary file for debugging purposes.
-# log(): Appends timestamped messages to the log file (default: INFO level).
-# log_debug(): Detailed debug information for troubleshooting.
-# log_error(): Error messages with ERROR prefix.
-# log_warn(): Warning messages with WARN prefix.
-# log_var(): Dumps variable name, value, and type for debugging.
-# log_state(): Logs current state of important variables.
-# log_header(): Creates a visual separator for major phases in the log.
-# log_cmd(): Logs a command and its exit code after execution.
-# ------------------------------------------------------------------------------
-TEMP_LOG="/tmp/armbian-install-amlogic.log"
-
-log() {
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [INFO]  $1" >> "$TEMP_LOG"
-}
-
-log_debug() {
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] $1" >> "$TEMP_LOG"
-}
-
-log_error() {
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] $1" >> "$TEMP_LOG"
-}
-
-log_warn() {
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [WARN]  $1" >> "$TEMP_LOG"
-}
-
-# Dump variable with name, value, and whether it's set/empty
-log_var() {
-    local var_name="$1"
-    local var_value="${!var_name}"
-    local var_status="SET"
-    [ -z "$var_value" ] && var_status="EMPTY"
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] VAR: $var_name = '$var_value' [$var_status]" >> "$TEMP_LOG"
-}
-
-# Log multiple variables at once for state inspection
-log_state() {
-    local label="$1"
-    shift
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [STATE] --- $label ---" >> "$TEMP_LOG"
-    for var_name in "$@"; do
-        local var_value="${!var_name}"
-        local var_status="SET"
-        [ -z "$var_value" ] && var_status="EMPTY"
-        echo -e "    $var_name = '$var_value' [$var_status]" >> "$TEMP_LOG"
-    done
-    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [STATE] --- END $label ---" >> "$TEMP_LOG"
-}
-
-# Log exit code from last command
-log_exit_code() {
-    local code=$?
-    local context="$1"
-    if [ $code -eq 0 ]; then
-        echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] EXIT_CODE: $code (SUCCESS) - $context" >> "$TEMP_LOG"
-    else
-        echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [DEBUG] EXIT_CODE: $code (FAILED) - $context" >> "$TEMP_LOG"
-    fi
-    return $code
-}
-
-log_header() {
-    echo -e "\n================================================================================" >> "$TEMP_LOG"
-    echo -e "   $1" >> "$TEMP_LOG"
-    echo -e "================================================================================\n" >> "$TEMP_LOG"
-}
-
-# Dialog sizing (see dialog_size). The margin leaves room for the backtitle, the shadow of the box and
-# some padding: measured with dialog, 6 rows and 8 columns leave at least one free line above and below
-# the box and three free columns at its left. The minimum keeps the result usable on a tiny terminal.
-DIALOG_MARGIN_ROWS=6
-DIALOG_MARGIN_COLS=8
-DIALOG_MIN_ROWS=10
-DIALOG_MIN_COLS=40
-DIALOG_SIZE=()
-
-# Size of the terminal, set by get_terminal_size; the fallback is used when it cannot be measured
-TERMINAL_FALLBACK_ROWS=24
-TERMINAL_FALLBACK_COLS=80
-TERMINAL_ROWS=0
-TERMINAL_COLS=0
-TERMINAL_SIZE_WARNED=0
-
-# Measures the terminal and sets TERMINAL_ROWS and TERMINAL_COLS. stty reads the terminal of stdin, and
-# /dev/tty covers a stdin that was redirected. A size is accepted only when both numbers are positive
-# (a serial console often reports 0 0). When nothing works, the fallback size is set, the failure is
-# logged (only once per run, the size is measured again at every call) and 1 is returned.
-get_terminal_size() {
-
-    local method
-    local size
-    local rows
-    local cols
-
-    for method in stty_stdin stty_tty environment; do
-
-        case "$method" in
-            stty_stdin)     size=$(stty size 2>/dev/null) ;;
-            stty_tty)       size=$( { stty size < /dev/tty; } 2>/dev/null) ;;
-            environment)    size="${LINES:-} ${COLUMNS:-}" ;;
+# ==============================================================================
+# 9. SOC DETECTION
+# ==============================================================================
+
+# Tells whether the DTB of the running system declares a GXBB (S905) or GXL (S905X/W/L/D) SoC,
+# the families that need the fake u-boot header (soc_fixup=gxl-).
+# Reads the "compatible" list (NUL-separated entries). An entry counts only when, once an
+# optional "amlogic," vendor prefix is removed, it is EXACTLY gxbb, gxl, meson-gxbb or meson-gxl
+# (case and spaces ignored: vendor DTs write "amlogic, Gxl"). Matching the whole entry avoids the
+# false positives of a substring search (letters inside another word, or a board of another
+# vendor that merely contains them).
+# Arguments: $1 - compatible file (/proc/device-tree/compatible on a running system).
+# Returns 0 when detected, 1 otherwise (also when the file does not exist).
+is_gxl_family() {
+
+    local dt_file="$1" entry
+
+    [ -r "$dt_file" ] || return 1
+
+    while IFS= read -r -d '' entry || [ -n "$entry" ]; do
+
+        entry=${entry,,}
+        entry=${entry// /}
+
+        case "${entry#amlogic,}" in
+            gxbb|gxl|meson-gxbb|meson-gxl) return 0 ;;
         esac
 
-        read -r rows cols <<< "$size"
-
-        if [[ "$rows" =~ ^[0-9]{1,6}$ && "$cols" =~ ^[0-9]{1,6}$ ]] && [ "$((10#$rows))" -gt 0 ] && [ "$((10#$cols))" -gt 0 ]; then
-
-            TERMINAL_ROWS=$(( 10#$rows ))
-            TERMINAL_COLS=$(( 10#$cols ))
-
-            return 0
-
-        fi
-
-    done
-
-    TERMINAL_ROWS=$TERMINAL_FALLBACK_ROWS
-    TERMINAL_COLS=$TERMINAL_FALLBACK_COLS
-
-    if [ "$TERMINAL_SIZE_WARNED" -eq 0 ]; then
-
-        TERMINAL_SIZE_WARNED=1
-        log_warn "Could not measure the terminal: using ${TERMINAL_ROWS}x${TERMINAL_COLS} for the size of the dialogs."
-
-    fi
+    done < "$dt_file"
 
     return 1
 
 }
 
-# Chooses the size of a dialog from the maximum the caller wants and from the size of the terminal.
-# The terminal minus a margin (DIALOG_MARGIN_ROWS and DIALOG_MARGIN_COLS) is the largest size a dialog
-# gets. Each dimension is decided on its own:
-#   - a number that fits is kept; a number that does not fit becomes the size that fits
-#   - auto, a missing or an invalid value becomes the size that fits (an invalid one is also logged)
-#   - 0 is passed as it is: dialog sizes that dimension by itself, with no margin
-# The optional third value is the height of the list of a menu, checklist or radiolist. When the height
-# had to be reduced, the list is reduced in the same proportion (never below 1 line). With auto, the list
-# is the height of the dialog minus 8, as in the build script of Armbian; a number is also kept within it
-# when the height is auto.
-# Arguments: $1 - height; $2 - width; $3 - height of the list (optional).
-# Sets DIALOG_SIZE (array): height, width and, when a third value was given, the height of the list.
-# Use it as "${DIALOG_SIZE[@]}" right after the call.
-dialog_size() {
-
-    local -a requested=("${1:-}" "${2:-}" "${3:-}")
-    local -a names=("height" "width" "list height")
-    local -a kind=()
-    local -a value=()
-    local avail_h
-    local avail_w
-    local h
-    local w
-    local l
-    local asked
-    local i
-
-    for i in 0 1 2; do
-
-        if [ -z "${requested[i]}" ] || [ "${requested[i]}" = "auto" ]; then
-
-            kind[i]="auto"
-
-        elif [[ "${requested[i]}" =~ ^[0-9]{1,6}$ ]]; then
-
-            value[i]=$(( 10#${requested[i]} ))
-            kind[i]="num"
-            [ "${value[i]}" -eq 0 ] && kind[i]="zero"
-
-        else
-
-            kind[i]="auto"
-            log_warn "dialog_size: invalid ${names[i]} '${requested[i]}': using the calculated size."
-
-        fi
-
-    done
-
-    get_terminal_size
-
-    avail_h=$(( TERMINAL_ROWS - DIALOG_MARGIN_ROWS ))
-    avail_w=$(( TERMINAL_COLS - DIALOG_MARGIN_COLS ))
-
-    [ "$avail_h" -lt "$DIALOG_MIN_ROWS" ] && avail_h=$DIALOG_MIN_ROWS
-    [ "$avail_w" -lt "$DIALOG_MIN_COLS" ] && avail_w=$DIALOG_MIN_COLS
-
-    case "${kind[0]}" in
-        zero)   h=0 ;;
-        num)    h=${value[0]}; [ "$h" -gt "$avail_h" ] && h=$avail_h ;;
-        *)      h=$avail_h ;;
-    esac
-
-    case "${kind[1]}" in
-        zero)   w=0 ;;
-        num)    w=${value[1]}; [ "$w" -gt "$avail_w" ] && w=$avail_w ;;
-        *)      w=$avail_w ;;
-    esac
-
-    DIALOG_SIZE=("$h" "$w")
-
-    if [ "$#" -ge 3 ]; then
-
-        case "${kind[2]}" in
-
-            zero)
-
-                l=0
-                ;;
-
-            num)
-
-                l=${value[2]}
-
-                if [ "${kind[0]}" = "num" ] && [ "$h" -lt "${value[0]}" ]; then
-
-                    # The height was reduced: the list follows in the same proportion
-                    l=$(( l * h / value[0] ))
-
-                elif [ "${kind[0]}" = "auto" ] && [ "$l" -gt $(( h - 8 )) ]; then
-
-                    l=$(( h - 8 ))
-
-                fi
-
-                [ "$l" -lt 1 ] && l=1
-                ;;
-
-            *)
-
-                l=0
-
-                if [ "$h" -ne 0 ]; then
-
-                    l=$(( h - 8 ))
-                    [ "$l" -lt 1 ] && l=1
-
-                fi
-                ;;
-
-        esac
-
-        DIALOG_SIZE+=("$l")
-
-    fi
-
-    asked="'${1:-}' '${2:-}'"
-    [ "$#" -ge 3 ] && asked+=" '$3'"
-
-    log_debug "dialog_size: terminal ${TERMINAL_ROWS}x${TERMINAL_COLS}, asked $asked, result ${DIALOG_SIZE[*]}"
-
-}
+# ==============================================================================
+# MAIN FLOW
+# From here on the script runs: only the functions above are used.
+# ==============================================================================
 
 # Clear previous log
 echo "" > "$TEMP_LOG"
