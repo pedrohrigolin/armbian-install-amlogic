@@ -1778,8 +1778,11 @@ ensure_target_unmounted() {
 #        plain blkdiscard (discard) when only that is advertised. Both are checked by reading
 #        windows back: the exit code alone proved nothing once.
 #     2. Otherwise, or when that fails: dd over the start and the end of the disk, timed. The
-#        rest of the disk is wiped too only when the measured speed says it takes up to
-#        WIPE_MAX_SECONDS (a disk of up to WIPE_FULL_LIMIT_BYTES is always wiped completely).
+#        rest of the disk is wiped too only when the disk is not larger than WIPE_AUTO_MAX_BYTES
+#        and the measured speed says it takes up to WIPE_MAX_SECONDS (a disk of up to
+#        WIPE_FULL_LIMIT_BYTES is always wiped completely). The cap exists because the speed is
+#        measured on the start and the end only: a write cache that is still absorbing them makes
+#        a big disk look faster than it is, and the wait would be much longer than planned.
 # - Full: the same fast methods over the whole disk, falling back to dd over the whole disk.
 # - Partial: the same fast methods only over the start (at least WIPE_HEAD_MIN_BYTES, and always
 #   up to the first partition) and over the end (WIPE_TAIL_BYTES) of the disk, falling back to
@@ -1788,6 +1791,7 @@ ensure_target_unmounted() {
 WIPE_HEAD_MIN_BYTES=$(( 1024 * 1024 * 1024 ))
 WIPE_TAIL_BYTES=$(( 500 * 1024 * 1024 ))
 WIPE_FULL_LIMIT_BYTES=$(( 2 * 1024 * 1024 * 1024 ))
+WIPE_AUTO_MAX_BYTES=$(( 24 * 1024 * 1024 * 1024 ))
 WIPE_MAX_SECONDS=600
 WIPE_CHUNK_BYTES=$(( 256 * 1024 * 1024 ))
 WIPE_WINDOW_BYTES=$(( 16 * 1024 * 1024 ))
@@ -1843,11 +1847,13 @@ wipe_fast_method() {
 
 }
 
-# Succeeds when the rest of the disk can be wiped by dd: the disk is small or the wipe is fast enough.
-# Arguments: $1 - disk size in bytes, $2 - estimated seconds.
+# Succeeds when the auto mode can wipe the rest of the disk by dd: the disk is not larger than
+# WIPE_AUTO_MAX_BYTES (the speed is measured on the start and the end only, and a write cache that is
+# still absorbing them makes a big disk look faster than it is), and it is either small or fast enough.
+# Arguments: $1 - disk size (bytes); $2 - estimated seconds for the rest of the disk.
 wipe_full_dd_ok() {
 
-    [ "$1" -le "$WIPE_FULL_LIMIT_BYTES" ] || [ "$2" -le "$WIPE_MAX_SECONDS" ]
+    [ "$1" -le "$WIPE_AUTO_MAX_BYTES" ] && { [ "$1" -le "$WIPE_FULL_LIMIT_BYTES" ] || [ "$2" -le "$WIPE_MAX_SECONDS" ]; }
 
 }
 
@@ -1875,7 +1881,7 @@ choose_wipe_mode() {
            --yes-label "Auto" \
            --extra-button --extra-label "Full" \
            --no-label "Partial" \
-           --yesno "\nHow should $TARGET_DISK be wiped before the installation?\nFast erase on this disk: $fast_text\n\n\ZbAuto (recommended)\Zn\n  Fast erase when the disk supports it. Otherwise it wipes the start and the end of the disk, measures the speed and wipes the rest only if that takes up to $(format_duration "$WIPE_MAX_SECONDS").\n\n\ZbFull\Zn\n  Erases the whole disk: fast when supported, otherwise zeroes every byte (slow on big disks).\n\n\ZbPartial\Zn\n  Erases only the first $(format_size "$(wipe_head_bytes)") and the last $(format_size "$WIPE_TAIL_BYTES"). Quick, but the old data in the rest of the disk is NOT erased." \
+           --yesno "\nHow should $TARGET_DISK be wiped before the installation?\nFast erase on this disk: $fast_text\n\n\ZbAuto (recommended)\Zn\n  Fast erase when the disk supports it. Otherwise it wipes the start and the end of the disk, measures the speed and wipes the rest only if the disk is up to $(format_size "$WIPE_AUTO_MAX_BYTES") and that takes up to $(format_duration "$WIPE_MAX_SECONDS").\n\n\ZbFull\Zn\n  Erases the whole disk: fast when supported, otherwise zeroes every byte (slow on big disks).\n\n\ZbPartial\Zn\n  Erases only the first $(format_size "$(wipe_head_bytes)") and the last $(format_size "$WIPE_TAIL_BYTES"). Quick, but the old data in the rest of the disk is NOT erased." \
            "${DIALOG_SIZE[@]}"
     
     choice=$?
@@ -2127,7 +2133,8 @@ wipe_fast_path() {
 
 # The dd part of the auto mode. Wipes the start and the end of the disk (WIPE_BORDERS) and uses that
 # to measure the write speed. The rest of the disk is wiped too, with another gauge, only when it
-# takes up to WIPE_MAX_SECONDS at that speed (a disk of up to WIPE_FULL_LIMIT_BYTES always is).
+# takes up to WIPE_MAX_SECONDS at that speed (a disk of up to WIPE_FULL_LIMIT_BYTES always is) and the
+# disk is not larger than WIPE_AUTO_MAX_BYTES, whatever the speed.
 # Uses WIPE_SIZE, WIPE_HEAD and WIPE_BORDERS. Sets WIPE_RESULT (full|partial); returns 1 on a write failure.
 wipe_dd_auto() {
 
@@ -2137,6 +2144,7 @@ wipe_dd_auto() {
     local elapsed
     local rate
     local rest_seconds
+    local borders_note="The speed measured here decides if the rest is wiped too."
 
     # A disk that is not larger than the borders is simply wiped completely
     if [ "${#WIPE_BORDERS[@]}" -eq 2 ]; then
@@ -2144,9 +2152,11 @@ wipe_dd_auto() {
         return
     fi
 
+    [ "$WIPE_SIZE" -gt "$WIPE_AUTO_MAX_BYTES" ] && borders_note="The rest is not wiped: the disk is larger than $(format_size "$WIPE_AUTO_MAX_BYTES")."
+
     started=$(date +%s.%N)
 
-    wipe_dd_borders "\nWiping the start and the end of the disk ($TARGET_DISK)...\n\nThe speed measured here decides if the rest is wiped too." || return 1
+    wipe_dd_borders "\nWiping the start and the end of the disk ($TARGET_DISK)...\n\n$borders_note" || return 1
 
     elapsed=$(awk -v a="$started" -v b="$(date +%s.%N)" 'BEGIN { printf "%.3f", b - a }')
     rate=$(awk -v bytes=$(( WIPE_HEAD + WIPE_TAIL_BYTES )) -v t="$elapsed" 'BEGIN { if (t < 0.001) t = 0.001; r = bytes / t; printf "%d", (r < 1 ? 1 : r) }')
@@ -2160,7 +2170,12 @@ wipe_dd_auto() {
 
     else
 
-        log "The rest of the disk would take too long: only the start and the end were wiped."
+        if [ "$WIPE_SIZE" -gt "$WIPE_AUTO_MAX_BYTES" ]; then
+            log "The disk is larger than $(format_size "$WIPE_AUTO_MAX_BYTES"): only the start and the end were wiped, whatever the speed measured."
+        else
+            log "The rest of the disk would take too long: only the start and the end were wiped."
+        fi
+
         WIPE_RESULT="partial"
 
     fi
