@@ -240,7 +240,7 @@ RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --delete
 # log_var(): Dumps variable name, value, and type for debugging.
 # log_state(): Logs current state of important variables.
 # log_header(): Creates a visual separator for major phases in the log.
-# log_cmd(): Logs a command and its exit code after execution.
+# log_exit_code(): Logs a command and its exit code after execution.
 # ------------------------------------------------------------------------------
 TEMP_LOG="/tmp/armbian-install-amlogic.log"
 
@@ -779,19 +779,37 @@ save_install_log() {
 on_exit() {
 
     local rc=$?
-    trap - INT TERM EXIT
+    local elapsed
+
+    # The signals are ignored from here until the process ends: the unmount of a disk that has just
+    # received the copy can take a long time to flush, and a second Ctrl+C (or a SIGTERM, or a dropped
+    # SSH session) must not kill the cleanup, the copy of the log or the final power off halfway.
+    # Ignored signals are inherited by umount, sync and dd, so they are not killed either
+    trap - EXIT
+    trap '' INT TERM HUP
     tput cnorm
+
+    # Ctrl+C or SIGTERM after the first destructive step: the steps below can take a while and the
+    # screen would show nothing, so the user may think the installer froze and turn the box off
+    if { [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; } && [ "$INSTALL_STARTED" -eq 1 ]; then
+
+        dialog_size 11 60
+
+        dialog --backtitle "$BACKTITLE" \
+            --title "Wait" \
+            --infobox "\nInterrupt received. Finishing the installation steps...\n\nUnmounting the disks and saving the log. This can take a while on slow disks.\n\nDo not turn the box off." \
+            "${DIALOG_SIZE[@]}"
+
+    fi
+
     cleanup_mounts
 
     if [ -n "$SCRIPT_START" ]; then
         elapsed=$(( $(date +%s) - SCRIPT_START ))
         log "Session ended at $(date '+%d/%m/%Y %H:%M:%S'). Total time: $(format_hms "$elapsed") (exit status $rc)."
     fi
-    
-    # The copy of the log must not be cut short by a Ctrl+C, a dropped SSH session (SIGHUP) or a
-    # SIGTERM: the signals are ignored until the process ends
-    trap '' INT TERM HUP
-    save_install_log "$rc"    
+
+    save_install_log "$rc"
 
     [ -n "$WIPE_STATUS_FILE" ] && rm -f "$WIPE_STATUS_FILE"
 
@@ -808,7 +826,7 @@ on_exit() {
         echo "WARNING: the log could not be saved. The copy in $TEMP_LOG is lost when the system restarts."
     elif [ "$rc" -ne 0 ]; then
         echo "Log of this session: $TEMP_LOG (kept until the system restarts)."
-    fi    
+    fi
 
     # Last step: the log is already on the disk when the system goes down
     [ "$POWEROFF_REQUESTED" -eq 1 ] && poweroff
@@ -3414,7 +3432,8 @@ log "--------------------------------------------"
 # Using UUIDs ensures correct mounting even if device names change.
 # Options:
 #   - noatime: Don't update access times (reduces eMMC writes)
-#   - commit=600: Sync data every 10 minutes (improves performance)
+#   - commit=120: Commit the journal every 2 minutes, the same as Armbian. It bounds what a power
+#     cut can lose: boxes are usually unplugged without a shutdown
 #   - errors=remount-ro: Remount read-only on errors
 # ------------------------------------------------------------------------------
 log "Updating /etc/fstab with new UUIDs..."
@@ -3448,7 +3467,7 @@ log_debug "  BOOT UUID: $NEW_UUID_BOOT"
 
 echo "# <file system> <mount point> <type> <options> <dump> <pass>" > "$FSTAB_FILE"
 echo "tmpfs /tmp tmpfs defaults,nosuid 0 0" >> "$FSTAB_FILE"
-echo "UUID=$NEW_UUID_ROOT / ext4 defaults,noatime,commit=600,errors=remount-ro 0 1" >> "$FSTAB_FILE"
+echo "UUID=$NEW_UUID_ROOT / ext4 defaults,noatime,commit=120,errors=remount-ro 0 1" >> "$FSTAB_FILE"
 echo "UUID=$NEW_UUID_BOOT /boot vfat defaults,noatime,umask=0077 0 2" >> "$FSTAB_FILE"
 
 log "New fstab created successfully."
