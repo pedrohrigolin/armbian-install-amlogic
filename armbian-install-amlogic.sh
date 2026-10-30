@@ -14,6 +14,11 @@ if [ "$EUID" -ne 0 ]; then
   exit 1
 fi
 
+# The installer must not stand inside a mount point of the target disk: a process whose current
+# directory is there keeps the mount busy, and ensure_target_unmounted would list the installer itself
+# as the holder. Every path used below is absolute
+cd / || exit 1
+
 # DEPENDENCY CHECK
 # Required packages:
 #   - pv: Progress viewer for disk operations
@@ -652,7 +657,7 @@ cleanup_mounts() {
 
     umount "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
 
-    umount -l "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null    
+    umount -l "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
 
     if [ -d "$WORK_DIR" ]; then
         rmdir "$WORK_DIR" 2>/dev/null || rm -rf --one-file-system "$WORK_DIR" 2>/dev/null
@@ -681,6 +686,7 @@ save_install_log() {
     local entry
     local number
     local next=1
+    local renamed
     local final
     local tmp
     local i
@@ -722,6 +728,28 @@ save_install_log() {
         fi
 
     done
+
+    # The number has no room left: the copies that remain are renumbered from 1, in the same order, so the
+    # rotation (which orders by the number) keeps working. A power cut halfway only scrambles their order
+    if [ "$next" -gt 99999 ]; then
+
+        for (( i = 0; i < ${#copies[@]}; i++ )); do
+
+            name="${copies[i]}"
+            renamed="$(printf '%05d' $(( i + 1 )))${name:5}"
+
+            if [ "$name" != "$renamed" ]; then
+
+                mv -f "$INSTALL_LOG_DIR/$name" "$INSTALL_LOG_DIR/$renamed" || return 1
+                copies[i]="$renamed"
+
+            fi
+
+        done
+
+        next=$(( ${#copies[@]} + 1 ))
+
+    fi
 
     [ "$next" -le 99999 ] || return 1
 
@@ -987,6 +1015,24 @@ disk_name() {    # product name: sysfs for mmc, VENDOR + MODEL for the rest
     m=$(trim "$(tr -s '[:space:]' ' ' <<<"$m")")   # squeeze lsblk's padding
 
     echo "${m:-Unknown}"
+
+}
+
+# ------------------------------------------------------------------------------
+# partition_prefix: separator between a disk name and the partition number.
+#
+# The kernel puts a "p" there when the disk name ends with a digit, so that the
+# number stays readable: mmcblk1 -> mmcblk1p1, nvme0n1 -> nvme0n1p1, sda -> sda1.
+#
+# Args:     $1  disk name or device node (mmcblk1 or /dev/mmcblk1)
+# Output:   "p", or nothing when the name ends with a letter
+# Returns:  0
+# ------------------------------------------------------------------------------
+partition_prefix() {   # partition_prefix disk -> "p", or nothing
+
+    if [[ "$1" =~ [0-9]$ ]]; then
+        echo "p"
+    fi
 
 }
 
@@ -1267,6 +1313,7 @@ validate_layout() {
 
     local errors=""
     local env_bytes
+    local env_gzip_failed=0
 
     log_header "PRE-FLIGHT LAYOUT VALIDATION"
 
@@ -1294,7 +1341,7 @@ validate_layout() {
                     env_bytes=$("$GZ" -dc "$ENV_FILE" 2>>"$TEMP_LOG" | wc -c)
                 else
                     errors+="\n• ENV_FILE failed the gzip integrity check ($ENV_FILE)."
-                    env_bytes=""
+                    env_gzip_failed=1
                 fi
 
             else
@@ -1310,7 +1357,12 @@ validate_layout() {
                 fi
 
             else
-                errors+="\n• Could not read the size of the env image ($ENV_FILE)."
+
+                # A failed gzip check was already reported above, and it is why the size is unknown
+                if [ "$env_gzip_failed" -eq 0 ]; then
+                    errors+="\n• Could not read the size of the env image ($ENV_FILE)."
+                fi
+
             fi
 
         fi
@@ -1899,7 +1951,7 @@ choose_wipe_mode() {
            --yes-label "Auto" \
            --extra-button --extra-label "Full" \
            --no-label "Partial" \
-           --yesno "\nHow should $TARGET_DISK be wiped before the installation?\nFast erase on this disk: $fast_text\n\n\ZbAuto (recommended)\Zn\n  Fast erase when the disk supports it. Otherwise it wipes the start and the end of the disk, measures the speed and wipes the rest only if the disk is up to $(format_size "$WIPE_AUTO_MAX_BYTES") and that takes up to $(format_duration "$WIPE_MAX_SECONDS").\n\n\ZbFull\Zn\n  Erases the whole disk: fast when supported, otherwise zeroes every byte (slow on big disks).\n\n\ZbPartial\Zn\n  Erases only the first $(format_size "$(wipe_head_bytes)") and the last $(format_size "$WIPE_TAIL_BYTES"). Quick, but the old data in the rest of the disk is NOT erased." \
+           --yesno "\nHow should $TARGET_DISK be wiped before the installation?\nFast erase on this disk: $fast_text\n\n\ZbAuto (recommended)\Zn\n  Fast erase when the disk supports it. Otherwise it wipes the start and the end of the disk, measures the speed and wipes the rest only if the disk is up to $(format_size "$WIPE_AUTO_MAX_BYTES") and that takes up to $(format_duration "$WIPE_MAX_SECONDS").\n\n\ZbFull\Zn\n  Wipes the whole disk: fast when supported, otherwise zeroes every byte (slow on big disks).\n\n\ZbPartial\Zn\n  Wipes only the first $(format_size "$(wipe_head_bytes)") and the last $(format_size "$WIPE_TAIL_BYTES"). Quick, but the old data in the rest of the disk is NOT erased." \
            "${DIALOG_SIZE[@]}"
     
     choice=$?
@@ -2145,7 +2197,17 @@ wipe_verify_ranges() {
 # Arguments: $1 - text of the gauge, then pairs "offset length" (bytes).
 wipe_fast_path() {
 
-    wipe_fast_ranges "$@" && wipe_verify_ranges "${@:2}"
+    wipe_fast_ranges "$@" || return 1
+
+    # The gauge stays at 100% while the windows are read back, so the screen says what is going on
+    dialog_size 10 60
+
+    dialog --backtitle "$BACKTITLE" \
+        --title "Wait" \
+        --infobox "\nChecking the wipe on $TARGET_DISK...\n\nReading back samples of the disk to confirm it was erased." \
+        "${DIALOG_SIZE[@]}"
+
+    wipe_verify_ranges "${@:2}"
 
 }
 
@@ -2274,8 +2336,9 @@ PROFILES_DIR="${BASE_CONFIG_DIR}/profiles"
 
 # Default partition start offset: 136 MiB = 278528 sectors (512 B)
 # Reserved gap before BOOT: 132 MiB for the factory layout + 4 MiB margin.
-# Reserved region before partition 1 (sectors 0 to OFFSET_START). The disk wipe zeroes it like the
-# rest of the disk: only a device profile (ENV_FILE) restores it, a generic installation leaves it zeroed.
+# Reserved region before partition 1 (sectors 0 to OFFSET_START). The disk wipe clears it in every
+# mode, because it is part of the start of the disk (zeroes, or the fill of an erased flash): only a
+# device profile (ENV_FILE) restores it, a generic installation leaves it cleared.
 OFFSET_START="278528"
 
 # U-Boot environment injection flag (enabled by device profiles)
@@ -2453,7 +2516,7 @@ if [ "$CHOICE_INDEX" -eq "$GENERIC_INDEX" ]; then
            --colors \
            --yes-label "Proceed Anyway" \
            --no-label "Exit" \
-           --yesno "\nYou selected the \Z1Generic Installation\Zn.\n\nThis mode will \Z1NOT\Zn inject any custom U-Boot environment variables.\n\n\Z1RISK:\Zn On locked devices (like HTV, BTV, ATV), the factory bootloader might fail to load Linux without these modifications, resulting in a black screen or boot loop.\n\nUse this only if:\n1. Your device has an unlocked/standard bootloader.\n2. You are sure you don't need special memory offsets.\n\nDo you want to proceed?" \
+           --yesno "\nYou selected the \Z1Generic Installation\Zn.\n\nThis mode will \Z1NOT\Zn inject any custom U-Boot environment variables.\n\n\Z1RISK:\Zn On locked devices (like TVBoxes), the factory bootloader might fail to load Linux without these modifications, resulting in a black screen or boot loop.\n\nUse this only if:\n1. Your device has an unlocked/standard bootloader.\n2. You are sure you don't need special memory offsets.\n\nDo you want to proceed?" \
            "${DIALOG_SIZE[@]}"
     
     if [ $? -ne 0 ]; then
@@ -2566,14 +2629,8 @@ log_state "Partition Layout" OFFSET_START BOOT_SIZE_MB BOOT_WIDTH_SECTORS P2_STA
 log_state "Target Configuration" TARGET_DISK ENV_INJECTION SELECTED_PROFILE_NAME
 log_state "Source Identification" ROOT_PART ROOT_DISK
 
-# Source partitions (moved up from the partitioning phase: the space check needs them)
-if [[ "$ROOT_DISK" =~ [0-9]$ ]]; then
-    PART_PREFIX_ROOT="p"
-else
-    PART_PREFIX_ROOT=""
-fi
+PART_PREFIX_ROOT=$(partition_prefix "$ROOT_DISK")
 
-log_debug "Root disk ends with number: $([[ "$ROOT_DISK" =~ [0-9]$ ]] && echo 'yes' || echo 'no')"
 log_debug "Using partition prefix for root: '$PART_PREFIX_ROOT'"
 
 ACTUAL_BOOT="/dev/${ROOT_DISK}${PART_PREFIX_ROOT}1"
@@ -2868,6 +2925,10 @@ EOF
 
 partprobe "$TARGET_DISK" >> "$TEMP_LOG" 2>&1
 PARTPROBE_EXIT=$?
+
+log_debug "Waiting for udev to process the new partitions..."
+udevadm settle --timeout=30 2>/dev/null
+
 sleep 5
 
 if [ $PARTPROBE_EXIT -ne 0 ]; then
@@ -2926,21 +2987,14 @@ log_debug "  Partition table type: $(blkid -o value -s PTTYPE "$TARGET_DISK" 2>/
 # Linux uses different naming schemes for partitions:
 #   - mmcblk0 -> mmcblk0p1, mmcblk0p2 (needs 'p' prefix)
 #   - sda -> sda1, sda2 (no prefix needed)
-# This logic detects which scheme to use based on disk name.
+# partition_prefix() detects which scheme to use based on the disk name.
 # ------------------------------------------------------------------------------
-if [[ "$TARGET_DISK" =~ [0-9]$ ]]; then
-    # Disk name ends with number (e.g., mmcblk0) - needs 'p' prefix
-    PART_PREFIX="p"
-else
-    # Disk name ends with letter (e.g., sda) - no prefix
-    PART_PREFIX=""
-fi
+PART_PREFIX=$(partition_prefix "$TARGET_DISK")
 
 # Build full partition device paths
 TARGET_BOOT="${TARGET_DISK}${PART_PREFIX}1"
 TARGET_ROOT="${TARGET_DISK}${PART_PREFIX}2"
 
-log_debug "Target disk ends with number: $([[ "$TARGET_DISK" =~ [0-9]$ ]] && echo 'yes' || echo 'no')"
 log_debug "Using partition prefix for target: '$PART_PREFIX'"
 
 log "Target BOOT: $TARGET_BOOT"
@@ -3107,8 +3161,8 @@ log_debug "  Target ROOT files: $(ls -1 "$MNT_TGT_ROOT" 2>/dev/null | wc -l) ite
 
 log "Starting CP for BOOT partition..."
 
-BOOT_SRC_SIZE=$(df -h "$MNT_SRC_BOOT" 2>/dev/null | cut -f1)
-log_debug "Source BOOT size: $BOOT_SRC_SIZE"
+BOOT_SRC_SIZE=$(df -h "$MNT_SRC_BOOT" 2>/dev/null | tail -1)
+log_debug "Source BOOT usage: $BOOT_SRC_SIZE"
 log_debug "Source BOOT contents: $(ls -la "$MNT_SRC_BOOT" 2>/dev/null | head -20)"
 log_debug "rsync command: rsync ${RSYNC_BOOT_OPTS[*]} --stats $MNT_SRC_BOOT/ $MNT_TGT_BOOT/"
 
@@ -3144,13 +3198,13 @@ if [ $CP_BOOT_EXIT -ne 0 ]; then
 fi
 
 log "BOOT partition copy completed successfully."
-log_debug "Target BOOT size after copy: $(df -h "$MNT_TGT_BOOT" 2>/dev/null | cut -f1)"
+log_debug "Target BOOT usage after copy: $(df -h "$MNT_TGT_BOOT" 2>/dev/null | tail -1)"
 log_debug "Target BOOT files: $(ls -1 "$MNT_TGT_BOOT" 2>/dev/null | wc -l) items"
 
 log "Starting RSYNC for ROOT partition..."
 
-ROOT_SRC_SIZE=$(df -h "$MNT_SRC_ROOT" --exclude="$MNT_SRC_ROOT/dev" --exclude="$MNT_SRC_ROOT/proc" --exclude="$MNT_SRC_ROOT/sys" --exclude="$MNT_SRC_ROOT/tmp" --exclude="$MNT_SRC_ROOT/run" --exclude="$MNT_SRC_ROOT/mnt" --exclude="$MNT_SRC_ROOT/media" 2>/dev/null | cut -f1)
-log_debug "Source ROOT size (excluding virtual fs): $ROOT_SRC_SIZE"
+ROOT_SRC_SIZE=$(df -h "$MNT_SRC_ROOT" 2>/dev/null | tail -1)
+log_debug "Source ROOT usage: $ROOT_SRC_SIZE"
 log_debug "Target ROOT free space: $(df -h "$MNT_TGT_ROOT" 2>/dev/null | tail -1)"
 log_debug "rsync exclude list: /dev/*, /proc/*, /sys/*, /tmp/*, /run/*, /mnt/*, /media/*, /lost+found, /boot/*, /var/log/journal/*, /var/lib/armbian-install-amlogic, /var/cache/apt/archives/*.deb, /var/crash/*, /var/lib/systemd/coredump/*"
 log_debug "Source ROOT /boot contents (hidden by the BOOT mount, not copied): $(ls -A "$MNT_SRC_ROOT/boot" 2>/dev/null | head -20)"
@@ -3228,7 +3282,7 @@ PARTPROBE_EXIT=$?
 log_debug "partprobe exit code: $PARTPROBE_EXIT"
 
 log_debug "Running udevadm settle..."
-udevadm settle 2>/dev/null
+udevadm settle --timeout=30 2>/dev/null
 log_debug "Waiting for device settle (5s)..."
 sleep 5
 log_debug "Syncing..."
@@ -3326,7 +3380,7 @@ else
 
         filename=$(basename "$filepath")
 
-        relative_path="${filepath#$DTB_BASE_DIR/}"
+        relative_path="${filepath#"$DTB_BASE_DIR"/}"
         
         DTB_OPTIONS+=("$relative_path" "$filename")
     
@@ -3527,6 +3581,8 @@ fi
 # must not share them. ssh-keygen -A creates only the keys that are MISSING, so the old ones
 # are moved out of the target first. They are put back if the generation fails, because a
 # target without host keys would not accept SSH connections at all.
+# The backup lives in WORK_DIR, which is removed when the partitions are unmounted, so it only
+# covers this block. If a restore fails, the originals are still on the installation media.
 # User keys (authorized_keys, id_*) are not touched: they belong to the users, not to the machine.
 # ------------------------------------------------------------------------------
 SSH_KEYS_BACKUP="$WORK_DIR/ssh_old"
@@ -3552,9 +3608,11 @@ if [ -x "$MNT_TGT_ROOT/usr/sbin/sshd" ]; then
             SSH_RESET_STATUS="kept"
 
             # Give back whatever was moved before the failure
-            if compgen -G "$SSH_KEYS_BACKUP/ssh_host_*" > /dev/null; then
-                mv "$SSH_KEYS_BACKUP"/ssh_host_* "$MNT_TGT_ROOT/etc/ssh/" >> "$TEMP_LOG" 2>&1 \
-                    || log_warn "Could not move all keys back; copies stay in $SSH_KEYS_BACKUP until the installer exits"
+            if ! compgen -G "$SSH_KEYS_BACKUP/ssh_host_*" > /dev/null \
+               || mv "$SSH_KEYS_BACKUP"/ssh_host_* "$MNT_TGT_ROOT/etc/ssh/" >> "$TEMP_LOG" 2>&1; then
+                rmdir "$SSH_KEYS_BACKUP"
+            else
+                log_warn "Could not give back all the original SSH host keys: the target may have only some of them, or none. The copies in $SSH_KEYS_BACKUP are removed when the partitions are unmounted; the originals are still on the installation media."
             fi
 
         elif ssh-keygen -A -f "$MNT_TGT_ROOT" >> "$TEMP_LOG" 2>&1 \
@@ -3579,7 +3637,7 @@ if [ -x "$MNT_TGT_ROOT/usr/sbin/sshd" ]; then
                || mv "$SSH_KEYS_BACKUP"/ssh_host_* "$MNT_TGT_ROOT/etc/ssh/" >> "$TEMP_LOG" 2>&1; then
                 rmdir "$SSH_KEYS_BACKUP"
             else
-                log_warn "Restore failed; the original keys stay in $SSH_KEYS_BACKUP until the installer exits"
+                log_warn "Could not restore the original SSH host keys: the target may have only some of them, or none. The copies in $SSH_KEYS_BACKUP are removed when the partitions are unmounted; the originals are still on the installation media."
             fi
 
         fi
@@ -3622,7 +3680,7 @@ mount | grep "$WORK_DIR" >> "$TEMP_LOG" 2>&1 || log_debug "No mounts found under
 
 cleanup_mounts
 
-log "All partitions unmounted successfully."
+log "Unmount step finished."
 log_debug "Verifying unmount - mounts under $WORK_DIR:"
 mount | grep "$WORK_DIR" >> "$TEMP_LOG" 2>&1 || log_debug "Confirmed: No mounts under $WORK_DIR"
 
