@@ -30,7 +30,7 @@ cd / || exit 1
 #   - fdisk: Partition table editor (standalone pkg on Debian 11+; binary ships
 #            with util-linux on older Ubuntu — checked by binary, not by package)
 #   - parted: Provides partprobe to notify kernel of partition changes
-#   - pigz | gzip: Decompress the gzip-compressed U-Boot environment (ENV_FILE).
+#   - pigz | gzip: Decompress the gzip-compressed asset (ASSET_FILE).
 #                  At least one of them must be installed and working. They are
 #                  NOT in DEPENDENCIES: they are handled separately below (see
 #                  GZ_CANDIDATES), so a missing pigz never aborts the install.
@@ -41,13 +41,13 @@ cd / || exit 1
 # ------------------------------------------------------------------------------
 DEPENDENCIES=(pv ncurses-bin dialog dosfstools e2fsprogs util-linux parted rsync udev)
 
-# Compression tool candidates for ENV_FILE (*.gz), in priority order.
+# Compression tool candidates for ASSET_FILE (*.gz), in priority order.
 # The first one that is installed AND works is used (see selection below).
 GZ_CANDIDATES=(pigz gzip)    # preference order
 
-# Decompression tool chosen for ENV_FILE: "pigz" or "gzip".
+# Decompression tool chosen for ASSET_FILE: "pigz" or "gzip".
 # Filled by the loop below with the first candidate that is installed and passes
-# a compress/decompress round trip. Used by the ENV_FILE integrity check and by
+# a compress/decompress round trip. Used by the ASSET_FILE integrity check and by
 # the on-the-fly decompression during injection, and recorded in the session
 # log. Only empty until the loop runs: the script exits if no candidate works.
 GZ=""
@@ -142,7 +142,7 @@ if [ -z "$GZ" ]; then
 
 fi
 
-echo "Using $GZ for ENV_FILE decompression."
+echo "Using $GZ for ASSET_FILE decompression."
 
 # ------------------------------------------------------------------------------
 # SINGLE INSTANCE LOCK
@@ -1288,8 +1288,8 @@ select_target_disk() {   # sets TARGET_DISK; returns 1 if cancelled or nothing t
 # be validated here instead of being discovered after the wipe.
 #   - BOOT_SIZE_MB must be a positive integer
 #   - OFFSET_START (LINUX_START_SECTOR) must be an integer >= 2048
-#   - ENV_OFFSET must be an integer (profiles with U-Boot env injection)
-#   - the injected env image must end before the first partition starts
+#   - ASSET_OFFSET must be an integer (profiles with an asset)
+#   - the asset must end before the first partition starts
 # Returns 0 if valid, 1 otherwise (after showing the reason).
 # ------------------------------------------------------------------------------
 layout_check_fail() {
@@ -1306,14 +1306,14 @@ layout_check_fail() {
 
 }
 
-# Validates partition offsets, BOOT size, and optional U-Boot env-image bounds
+# Validates partition offsets, BOOT size, and the optional asset bounds
 # before the target disk can be wiped.
 # Returns 0 for a safe layout, or 1 after displaying the validation errors.
 validate_layout() {
 
     local errors=""
-    local env_bytes
-    local env_gzip_failed=0
+    local asset_bytes
+    local asset_gzip_failed=0
 
     log_header "PRE-FLIGHT LAYOUT VALIDATION"
 
@@ -1327,40 +1327,40 @@ validate_layout() {
         errors+="\n• The partition start ($OFFSET_START) is below the first usable sector (2048)."
     fi
 
-    if [ "$ENV_INJECTION" = "true" ]; then
+    if [ "$ASSET_INJECTION" = "true" ]; then
 
-        if ! [[ "$ENV_OFFSET" =~ ^[0-9]+$ ]]; then
+        if ! [[ "$ASSET_OFFSET" =~ ^[0-9]+$ ]]; then
 
-            errors+="\n• ENV_OFFSET must be an integer number of sectors (got '$ENV_OFFSET')."
+            errors+="\n• ASSET_OFFSET must be an integer number of sectors (got '$ASSET_OFFSET')."
 
         elif [[ "$OFFSET_START" =~ ^[0-9]+$ ]]; then
 
-            if [[ "$ENV_FILE" == *.gz ]]; then
+            if [[ "$ASSET_FILE" == *.gz ]]; then
 
-                if "$GZ" -t "$ENV_FILE" >> "$TEMP_LOG" 2>&1; then
-                    env_bytes=$("$GZ" -dc "$ENV_FILE" 2>>"$TEMP_LOG" | wc -c)
+                if "$GZ" -t "$ASSET_FILE" >> "$TEMP_LOG" 2>&1; then
+                    asset_bytes=$("$GZ" -dc "$ASSET_FILE" 2>>"$TEMP_LOG" | wc -c)
                 else
-                    errors+="\n• ENV_FILE failed the gzip integrity check ($ENV_FILE)."
-                    env_gzip_failed=1
+                    errors+="\n• ASSET_FILE failed the gzip integrity check ($ASSET_FILE)."
+                    asset_gzip_failed=1
                 fi
 
             else
-                env_bytes=$(stat -c%s "$ENV_FILE" 2>>"$TEMP_LOG")
+                asset_bytes=$(stat -c%s "$ASSET_FILE" 2>>"$TEMP_LOG")
             fi
 
-            if [[ "$env_bytes" =~ ^[0-9]+$ ]] && [ "$env_bytes" -gt 0 ]; then
+            if [[ "$asset_bytes" =~ ^[0-9]+$ ]] && [ "$asset_bytes" -gt 0 ]; then
 
-                log_debug "Env image: $env_bytes bytes at sector $ENV_OFFSET | first partition starts at sector $OFFSET_START"
+                log_debug "Asset: $asset_bytes bytes at sector $ASSET_OFFSET | first partition starts at sector $OFFSET_START"
 
-                if [ $(( ENV_OFFSET * 512 + env_bytes )) -gt $(( OFFSET_START * 512 )) ]; then
-                    errors+="\n• The U-Boot env image (sector $ENV_OFFSET, $env_bytes bytes) overlaps the first partition (starts at sector $OFFSET_START)."
+                if [ $(( ASSET_OFFSET * 512 + asset_bytes )) -gt $(( OFFSET_START * 512 )) ]; then
+                    errors+="\n• The asset (sector $ASSET_OFFSET, $asset_bytes bytes) overlaps the first partition (starts at sector $OFFSET_START)."
                 fi
 
             else
 
                 # A failed gzip check was already reported above, and it is why the size is unknown
-                if [ "$env_gzip_failed" -eq 0 ]; then
-                    errors+="\n• Could not read the size of the env image ($ENV_FILE)."
+                if [ "$asset_gzip_failed" -eq 0 ]; then
+                    errors+="\n• Could not read the size of the asset ($ASSET_FILE)."
                 fi
 
             fi
@@ -2338,11 +2338,11 @@ PROFILES_DIR="${BASE_CONFIG_DIR}/profiles"
 # Reserved gap before BOOT: 132 MiB for the factory layout + 4 MiB margin.
 # Reserved region before partition 1 (sectors 0 to OFFSET_START). The disk wipe clears it in every
 # mode, because it is part of the start of the disk (zeroes, or the fill of an erased flash): only a
-# device profile (ENV_FILE) restores it, a generic installation leaves it cleared.
+# device profile (ASSET_FILE) restores it, a generic installation leaves it cleared.
 OFFSET_START="278528"
 
-# U-Boot environment injection flag (enabled by device profiles)
-ENV_INJECTION="false"
+# Asset injection flag (enabled by device profiles)
+ASSET_INJECTION="false"
 
 SELECTED_PROFILE_NAME="Generic / No Profile"
 
@@ -2435,8 +2435,8 @@ fdisk -l "$TARGET_DISK" >> "$TEMP_LOG" 2>&1
 # Profiles contain device-specific configurations such as:
 #   - BOARD_NAME: Human-readable device name
 #   - LINUX_START_SECTOR: Custom partition offset for locked bootloaders
-#   - ENV_FILE: U-Boot environment binary to inject
-#   - ENV_OFFSET: Sector offset for environment injection
+#   - ASSET_FILE: Binary written as it is at ASSET_OFFSET (U-Boot, its environment, or other board data)
+#   - ASSET_OFFSET: Sector offset where the asset is written
 # ------------------------------------------------------------------------------
 BOARD_OPTIONS=()
 
@@ -2516,7 +2516,7 @@ if [ "$CHOICE_INDEX" -eq "$GENERIC_INDEX" ]; then
            --colors \
            --yes-label "Proceed Anyway" \
            --no-label "Exit" \
-           --yesno "\nYou selected the \Z1Generic Installation\Zn.\n\nThis mode will \Z1NOT\Zn inject any custom U-Boot environment variables.\n\n\Z1RISK:\Zn On locked devices (like TVBoxes), the factory bootloader might fail to load Linux without these modifications, resulting in a black screen or boot loop.\n\nUse this only if:\n1. Your device has an unlocked/standard bootloader.\n2. You are sure you don't need special memory offsets.\n\nDo you want to proceed?" \
+           --yesno "\nYou selected the \Z1Generic Installation\Zn.\n\nThis mode will \Z1NOT\Zn write any board asset (U-Boot or its environment).\n\n\Z1RISK:\Zn On locked devices (common among TV boxes), the factory bootloader might fail to load Linux without these modifications, resulting in a black screen or boot loop.\n\nUse this only if:\n1. Your device has an unlocked/standard bootloader.\n2. You are sure you don't need special memory offsets.\n\nDo you want to proceed?" \
            "${DIALOG_SIZE[@]}"
     
     if [ $? -ne 0 ]; then
@@ -2527,7 +2527,7 @@ if [ "$CHOICE_INDEX" -eq "$GENERIC_INDEX" ]; then
     # Apply Defaults (Generic)
     SELECTED_PROFILE_NAME="Generic / Standard"
     
-    ENV_INJECTION="false"
+    ASSET_INJECTION="false"
     
 else
     
@@ -2545,7 +2545,7 @@ else
     log_debug "Profile sourced successfully"
     
     # Log all variables that might have been set by the profile
-    log_state "Post-Profile Variables" BOARD_NAME LINUX_START_SECTOR ENV_FILE ENV_OFFSET
+    log_state "Post-Profile Variables" BOARD_NAME LINUX_START_SECTOR ASSET_FILE ASSET_OFFSET
     
     # Override default partition offset if profile specifies a custom one
     if [ -n "$LINUX_START_SECTOR" ]; then 
@@ -2555,50 +2555,50 @@ else
         log_debug "Using default OFFSET_START: $OFFSET_START"
     fi
     
-    # Enable U-Boot environment injection if profile provides both file and offset
-    if [ -n "$ENV_FILE" ] && [ -n "$ENV_OFFSET" ]; then
+    # Enable the asset injection if profile provides both file and offset
+    if [ -n "$ASSET_FILE" ] && [ -n "$ASSET_OFFSET" ]; then
     
-        ENV_INJECTION="true"
-        log_debug "Environment injection ENABLED"
+        ASSET_INJECTION="true"
+        log_debug "Asset injection ENABLED"
     
         SELECTED_PROFILE_NAME="$BOARD_NAME"
 
-        if [ ! -f "$ENV_FILE" ]; then
+        if [ ! -f "$ASSET_FILE" ]; then
 
             # .img not found, try .img.gz
-            if [ -f "${ENV_FILE}.gz" ]; then
+            if [ -f "${ASSET_FILE}.gz" ]; then
 
-                log_debug "ENV_FILE '$ENV_FILE' not found, found compressed variant: ${ENV_FILE}.gz"
+                log_debug "ASSET_FILE '$ASSET_FILE' not found, found compressed variant: ${ASSET_FILE}.gz"
 
-                ENV_FILE="${ENV_FILE}.gz"
+                ASSET_FILE="${ASSET_FILE}.gz"
 
-                log "Validating gzip integrity of ENV_FILE: $ENV_FILE"
-                if ! "$GZ" -t "$ENV_FILE" >> "$TEMP_LOG" 2>&1; then
-                    log_error "ENV_FILE '${ENV_FILE}' failed gzip integrity check"
+                log "Validating gzip integrity of ASSET_FILE: $ASSET_FILE"
+                if ! "$GZ" -t "$ASSET_FILE" >> "$TEMP_LOG" 2>&1; then
+                    log_error "ASSET_FILE '${ASSET_FILE}' failed gzip integrity check"
                     exit 1
                 fi
 
-                log_debug "ENV_FILE gzip integrity OK"
+                log_debug "ASSET_FILE gzip integrity OK"
 
             else
 
-                log_error "Specified ENV_FILE '${ENV_FILE}' does not exist (tried .img and .img.gz)"
-                log_debug "Checking path: $(ls -la "$(dirname "$ENV_FILE")" 2>&1)"
+                log_error "Specified ASSET_FILE '${ASSET_FILE}' does not exist (tried .img and .img.gz)"
+                log_debug "Checking path: $(ls -la "$(dirname "$ASSET_FILE")" 2>&1)"
                 exit 1
 
             fi
 
         fi
-        log_debug "ENV_FILE exists and is accessible"
+        log_debug "ASSET_FILE exists and is accessible"
 
     else
 
-        ENV_INJECTION="false"
-        log_debug "Environment injection DISABLED (missing ENV_FILE or ENV_OFFSET)"
-        log_var ENV_FILE
-        log_var ENV_OFFSET
+        ASSET_INJECTION="false"
+        log_debug "Asset injection DISABLED (missing ASSET_FILE or ASSET_OFFSET)"
+        log_var ASSET_FILE
+        log_var ASSET_OFFSET
     
-        SELECTED_PROFILE_NAME="$BOARD_NAME (No Env Injection)"
+        SELECTED_PROFILE_NAME="$BOARD_NAME (No Asset Injection)"
     
     fi
     
@@ -2608,14 +2608,14 @@ log "Selected Profile: $SELECTED_PROFILE_NAME"
 
 log "Partition Start Offset: $OFFSET_START"
 
-if [ "$ENV_INJECTION" == "true" ]; then
+if [ "$ASSET_INJECTION" == "true" ]; then
 
-    log "Env Injection: ENABLED (File: $ENV_FILE @ Offset: $ENV_OFFSET)"
-    log_debug "ENV_FILE size: $(stat -c%s "$ENV_FILE" 2>/dev/null || echo 'N/A') bytes"
+    log "Asset Injection: ENABLED (File: $ASSET_FILE @ Offset: $ASSET_OFFSET)"
+    log_debug "ASSET_FILE size: $(stat -c%s "$ASSET_FILE" 2>/dev/null || echo 'N/A') bytes"
 
 else
 
-    log "Env Injection: DISABLED"
+    log "Asset Injection: DISABLED"
 
 fi
 
@@ -2626,7 +2626,7 @@ BOOT_SIZE_STR="+${BOOT_SIZE_MB}M"
 
 log_header "FINAL CONFIGURATION STATE"
 log_state "Partition Layout" OFFSET_START BOOT_SIZE_MB BOOT_WIDTH_SECTORS P2_START BOOT_SIZE_STR
-log_state "Target Configuration" TARGET_DISK ENV_INJECTION SELECTED_PROFILE_NAME
+log_state "Target Configuration" TARGET_DISK ASSET_INJECTION SELECTED_PROFILE_NAME
 log_state "Source Identification" ROOT_PART ROOT_DISK
 
 PART_PREFIX_ROOT=$(partition_prefix "$ROOT_DISK")
@@ -2811,36 +2811,37 @@ sync
 log_debug "Waiting 5 seconds for device to settle..."
 sleep 5
 
-# ------------------------------------------------------------------------------
-# U-BOOT ENVIRONMENT INJECTION
-# For locked bootloaders (HTV, BTV, ATV, etc.), we need to inject custom
-# environment variables that tell U-Boot where to find the Linux kernel.
-# This is written to a specific sector offset on the eMMC.
-# ------------------------------------------------------------------------------
-if [ "$ENV_INJECTION" == "true" ]; then
+# ASSET INJECTION
+# For locked bootloaders (common among TV boxes), the profile provides an asset: a binary
+# that is written as it is at a sector offset of the disk. Depending on the board it is
+# the whole U-Boot extracted from the Android firmware (offset 0), or only its environment
+# (the variables that tell U-Boot where to find the Linux kernel).
+# It runs after the wipe and before fdisk: fdisk writes a new MBR in sector 0, so an asset
+# that covers sector 0 keeps everything from sector 1 on, but not the first 440 bytes.
+if [ "$ASSET_INJECTION" == "true" ]; then
 
-    log "Injecting Custom U-Boot Environment..."
-    log_debug "ENV_FILE: $ENV_FILE"
-    log_debug "ENV_OFFSET: $ENV_OFFSET sectors"
-    log_debug "ENV_OFFSET in bytes: $((ENV_OFFSET * 512))"
-    log_debug "ENV_FILE size: $(stat -c%s "$ENV_FILE") bytes"
-    log_debug "DD command: dd if=$ENV_FILE of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc,nocreat"
+    log "Injecting the board asset..."
+    log_debug "ASSET_FILE: $ASSET_FILE"
+    log_debug "ASSET_OFFSET: $ASSET_OFFSET sectors"
+    log_debug "ASSET_OFFSET in bytes: $((ASSET_OFFSET * 512))"
+    log_debug "ASSET_FILE size: $(stat -c%s "$ASSET_FILE") bytes"
+    log_debug "DD command: dd if=$ASSET_FILE of=$TARGET_DISK bs=512 seek=$ASSET_OFFSET conv=notrunc,nocreat"
 
     dialog_size 7 60
 
     dialog \
         --backtitle "$BACKTITLE" \
         --title "Wait" \
-        --infobox "\nInjecting bootloader environment for $BOARD_NAME..." \
+        --infobox "\nWriting the board assets for $BOARD_NAME..." \
         "${DIALOG_SIZE[@]}"
     
-    # Write environment binary to specific sector offset
-    if [[ "$ENV_FILE" == *.gz ]]; then
+    # Write the asset to the sector offset
+    if [[ "$ASSET_FILE" == *.gz ]]; then
 
-        log_debug "ENV_FILE is gzip compressed, decompressing on-the-fly via $GZ"
-        log_debug "$GZ command: $GZ -dc $ENV_FILE | dd of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc,nocreat"
+        log_debug "ASSET_FILE is gzip compressed, decompressing on-the-fly via $GZ"
+        log_debug "$GZ command: $GZ -dc $ASSET_FILE | dd of=$TARGET_DISK bs=512 seek=$ASSET_OFFSET conv=notrunc,nocreat"
 
-        "$GZ" -dc "$ENV_FILE" 2>>"$TEMP_LOG" | dd of="$TARGET_DISK" bs=512 seek="$ENV_OFFSET" conv=notrunc,nocreat >> "$TEMP_LOG" 2>&1
+        "$GZ" -dc "$ASSET_FILE" 2>>"$TEMP_LOG" | dd of="$TARGET_DISK" bs=512 seek="$ASSET_OFFSET" conv=notrunc,nocreat >> "$TEMP_LOG" 2>&1
         INJECT_PIPE_STATUS=("${PIPESTATUS[@]}")
 
         log_debug "Injection pipeline exit codes ($GZ | dd): ${INJECT_PIPE_STATUS[0]} ${INJECT_PIPE_STATUS[1]}"
@@ -2851,9 +2852,9 @@ if [ "$ENV_INJECTION" == "true" ]; then
 
     else
 
-        log_debug "DD command: dd if=$ENV_FILE of=$TARGET_DISK bs=512 seek=$ENV_OFFSET conv=notrunc,nocreat"
+        log_debug "DD command: dd if=$ASSET_FILE of=$TARGET_DISK bs=512 seek=$ASSET_OFFSET conv=notrunc,nocreat"
 
-        dd if="$ENV_FILE" of="$TARGET_DISK" bs=512 seek="$ENV_OFFSET" conv=notrunc,nocreat >> "$TEMP_LOG" 2>&1
+        dd if="$ASSET_FILE" of="$TARGET_DISK" bs=512 seek="$ASSET_OFFSET" conv=notrunc,nocreat >> "$TEMP_LOG" 2>&1
         DD_EXIT_CODE=$?
 
     fi
@@ -2862,21 +2863,21 @@ if [ "$ENV_INJECTION" == "true" ]; then
         
     if [ "$DD_EXIT_CODE" -ne 0 ]; then
 
-        log_error "Environment injection failed! Exit code: $DD_EXIT_CODE"
+        log_error "Asset injection failed! Exit code: $DD_EXIT_CODE"
         log_debug "Checking if target disk is still accessible: $(ls -la "$TARGET_DISK" 2>&1)"
 
         dialog_size 8 50
 
-        dialog --msgbox "Error injecting U-Boot environment.\nCheck log." "${DIALOG_SIZE[@]}"
+        dialog --msgbox "Error writing the board asset.\nCheck log." "${DIALOG_SIZE[@]}"
 
         exit 1
 
     fi
 
-    log "Environment injection successful."
+    log "Asset injection successful."
 
     sync
-    log_debug "Waiting 5 seconds after env injection..."
+    log_debug "Waiting 5 seconds after asset injection..."
     sleep 5
 
 fi
@@ -3690,7 +3691,7 @@ log "Target Disk: $TARGET_DISK"
 log "Target BOOT: $TARGET_BOOT (UUID: $NEW_UUID_BOOT)"
 log "Target ROOT: $TARGET_ROOT (UUID: $NEW_UUID_ROOT)"
 log "Partition Offset: $OFFSET_START sectors"
-log "Environment Injection: $ENV_INJECTION"
+log "Asset Injection: $ASSET_INJECTION"
 log "Old fstab: $FSTAB_BACKUP_STATUS"
 log "SSH Host Keys: $SSH_RESET_STATUS"
 log "Machine ID Reset: $MACHINE_ID_RESET_STATUS"
