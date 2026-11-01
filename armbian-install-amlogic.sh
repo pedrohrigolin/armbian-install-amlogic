@@ -2316,6 +2316,24 @@ log_debug "Total Memory: $(free -h | awk '/^Mem:/ {print $2}')"
 log_debug "Available Memory: $(free -h | awk '/^Mem:/ {print $7}')"
 log_debug "CPU Info: $(grep -m1 'model name' /proc/cpuinfo | cut -d':' -f2 | xargs)"
 log_debug "Architecture: $(uname -m)"
+
+# Hardware and image of the box, to know where a saved log came from
+DT_MODEL=$(cat /proc/device-tree/model 2>/dev/null | tr '\0' ' ')
+DT_COMPATIBLE=$(cat /proc/device-tree/compatible 2>/dev/null | tr '\0' ' ')
+log_debug "Device model: ${DT_MODEL:-(unavailable)}"
+log_debug "Device compatible: ${DT_COMPATIBLE:-(unavailable)}"
+
+for RELEASE_FILE in /etc/armbian-release /etc/armbian-image-release; do
+
+    if [ -f "$RELEASE_FILE" ]; then
+        log_debug "$RELEASE_FILE:"
+        cat "$RELEASE_FILE" >> "$TEMP_LOG" 2>&1
+    else
+        log_debug "$RELEASE_FILE: not found"
+    fi
+
+done
+
 log "Decompression tool: $GZ ($("$GZ" -V 2>&1 | head -n1))"
 log "Mounted Disks (Before):"
 lsblk -o NAME,SIZE,TYPE,MOUNTPOINT >> "$TEMP_LOG"
@@ -3325,11 +3343,14 @@ fi
 #   - extraargs: Kernel command line arguments
 #   - fdtfile: Device Tree Blob file for hardware description
 #   - rootdev: UUID of root partition for mounting
+#   - rootfstype: Filesystem of the root partition (always ext4 here)
 # If file exists, we update it. Otherwise, create from template.
 # ------------------------------------------------------------------------------
 ARMBIANENV_FILE="$MNT_TGT_BOOT/armbianEnv.txt"
 log_var ARMBIANENV_FILE
 log_debug "Checking if armbianEnv.txt exists at: $ARMBIANENV_FILE"
+
+ROOT_ENTRY_REGEX='^[[:space:]]*#*[[:space:]]*(rootdev|rootfstype)'
 
 if [ -f "$ARMBIANENV_FILE" ]; then
 
@@ -3340,12 +3361,12 @@ if [ -f "$ARMBIANENV_FILE" ]; then
     cp "$ARMBIANENV_FILE" "${ARMBIANENV_FILE}.bak"
     log_debug "Backup created at: ${ARMBIANENV_FILE}.bak"
 
-    log "Removing existing rootdev entries from armbianEnv.txt..."
-    log_debug "Lines matching rootdev before removal: $(grep -c 'rootdev' "$ARMBIANENV_FILE" 2>/dev/null || echo '0')"
+    log "Removing existing rootdev and rootfstype entries from armbianEnv.txt..."
+    log_debug "Lines matching rootdev or rootfstype before removal: $(grep -c -E "$ROOT_ENTRY_REGEX" "$ARMBIANENV_FILE" 2>/dev/null || true)"
 
-    # Remove existing rootdev entries to avoid duplicates
-    sed -i '/^[[:space:]]*#*[[:space:]]*rootdev/d' "$ARMBIANENV_FILE"
-    log_debug "Lines matching rootdev after removal: $(grep -c 'rootdev' "$ARMBIANENV_FILE" 2>/dev/null || echo '0')"
+    # Remove existing rootdev and rootfstype entries (commented ones too) to avoid duplicates
+    sed -i -E "/$ROOT_ENTRY_REGEX/d" "$ARMBIANENV_FILE"
+    log_debug "Lines matching rootdev or rootfstype after removal: $(grep -c -E "$ROOT_ENTRY_REGEX" "$ARMBIANENV_FILE" 2>/dev/null || true)"
 
 else
 
@@ -3476,6 +3497,7 @@ else
 fi
 
 echo -e "\nrootdev=UUID=$NEW_UUID_ROOT" >> "$ARMBIANENV_FILE"
+echo -e "\nrootfstype=ext4" >> "$ARMBIANENV_FILE"
 
 log "--- CONTENT VERIFICATION: armbianEnv.txt ---"
 cat "$ARMBIANENV_FILE" >> "$TEMP_LOG"
@@ -3530,6 +3552,36 @@ log "New fstab created successfully."
 log "--- CONTENT VERIFICATION: fstab ---"
 cat "$FSTAB_FILE" >> "$TEMP_LOG"
 log "-----------------------------------"
+
+# ------------------------------------------------------------------------------
+# INSTALLED MARKER
+# Armbian marks an image that was installed with INSTALLED=true in /etc/armbian-image-release.
+# Only the target is changed, and only if the file is there (it is not created here).
+# ------------------------------------------------------------------------------
+IMAGE_RELEASE_FILE="$MNT_TGT_ROOT/etc/armbian-image-release"
+
+if [ -f "$IMAGE_RELEASE_FILE" ] && [ ! -L "$IMAGE_RELEASE_FILE" ]; then
+
+    # Remove an old marker (and any duplicate), make sure the last line ends with a newline, then add it
+    if {
+        sed -i '/^INSTALLED=/d' "$IMAGE_RELEASE_FILE" \
+        && { [ -z "$(tail -c1 "$IMAGE_RELEASE_FILE")" ] || echo >> "$IMAGE_RELEASE_FILE"; } \
+        && echo "INSTALLED=true" >> "$IMAGE_RELEASE_FILE"
+    } >> "$TEMP_LOG" 2>&1; then
+
+        log "Marked the image as installed (INSTALLED=true in /etc/armbian-image-release)."
+
+    else
+
+        log_warn "Could not write INSTALLED=true to /etc/armbian-image-release of the target."
+
+    fi
+
+else
+
+    log_debug "/etc/armbian-image-release not found in the target (or not a regular file): installed marker not written"
+
+fi
 
 # ------------------------------------------------------------------------------
 # MACHINE ID RESET
