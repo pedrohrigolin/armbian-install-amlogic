@@ -2323,6 +2323,19 @@ DT_COMPATIBLE=$(cat /proc/device-tree/compatible 2>/dev/null | tr '\0' ' ')
 log_debug "Device model: ${DT_MODEL:-(unavailable)}"
 log_debug "Device compatible: ${DT_COMPATIBLE:-(unavailable)}"
 
+
+# MAC address of each physical NIC, how the kernel got it (addr_assign_type: 0 permanent, 1 random,
+# 2 stolen, 3 set by userspace) and the one the firmware passed in the device tree, if any
+for NIC in "$SYSFS"/class/net/*; do
+
+    [ -e "$NIC/device" ] || continue
+
+    NIC_DT_MAC=$(od -An -tx1 "$NIC/device/of_node/local-mac-address" 2>/dev/null | xargs | tr ' ' ':')
+
+    log_debug "NIC ${NIC##*/}: address $(cat "$NIC/address" 2>/dev/null), addr_assign_type $(cat "$NIC/addr_assign_type" 2>/dev/null), device tree MAC ${NIC_DT_MAC:-(none)}, driver $(basename "$(readlink -f "$NIC/device/driver")" 2>/dev/null)"
+
+done
+
 for RELEASE_FILE in /etc/armbian-release /etc/armbian-image-release; do
 
     if [ -f "$RELEASE_FILE" ]; then
@@ -3468,7 +3481,7 @@ else
     # - rootflags=data=writeback: Improves eMMC write performance
     # - fsck.fix/repair: Auto-fix filesystem errors on boot
     # - pd_ignore_unused/clk_ignore_unused: Prevents power domain issues
-    echo "extraargs=earlycon console=ttyS0,921600n8 rootflags=data=writeback rw no_console_suspend consoleblank=0 fsck.fix=yes fsck.repair=yes net.ifnames=0 watchdog.stop_on_reboot=0 pd_ignore_unused clk_ignore_unused rootdelay=5" > "$ARMBIANENV_FILE"
+    echo "extraargs=earlycon rootflags=data=writeback rw no_console_suspend consoleblank=0 fsck.fix=yes fsck.repair=yes net.ifnames=0 watchdog.stop_on_reboot=0 pd_ignore_unused clk_ignore_unused rootdelay=5" > "$ARMBIANENV_FILE"
     echo "bootlogo=false" >> "$ARMBIANENV_FILE"
     echo "verbosity=7" >> "$ARMBIANENV_FILE"
     echo "usbstoragequirks=0x2537:0x1066:u,0x2537:0x1068:u" >> "$ARMBIANENV_FILE"
@@ -3586,7 +3599,8 @@ fi
 # ------------------------------------------------------------------------------
 # MACHINE ID RESET
 # Boxes installed from the same pendrive would all inherit its machine ID, and a repeated ID
-# means a repeated identity (for example, the DHCP client ID is derived from it).
+# means a repeated identity (for example, the DHCP client ID is derived from it). The MAC address
+# of a box whose firmware gives none is derived from it too (see MAC ADDRESS PINS).
 # - /etc/machine-id is left as an empty file, the documented state for an image used on many
 #   machines: systemd generates a new ID on the next boot and saves it.
 # - /var/lib/dbus/machine-id is the D-Bus copy of the same ID. When /etc/machine-id is empty,
@@ -3626,6 +3640,140 @@ if [ -e "$DBUS_MACHINE_ID_FILE" ] || [ -L "$DBUS_MACHINE_ID_FILE" ]; then
 
 else
     log_debug "No /var/lib/dbus/machine-id in the target: nothing to replace."
+fi
+
+# ------------------------------------------------------------------------------
+# MAC ADDRESS PINS
+# The installation media is a system that already booted once, so it can carry a MAC address
+# that Armbian fixed on it. Copied as it is, every box installed from the same media would get
+# the same address. Only what Armbian is known to write is undone, and only when it holds a
+# literal address (random, stable, permanent and preserve are policies, not addresses):
+#   - /etc/netplan/20-eth-fixed-mac.yaml (since June 2024, images that use networkd): removed
+#   - cloned-mac-address=<MAC> in the NetworkManager profiles (2018 to 2024): the line is removed
+#   - MACAddress=<MAC> under [Link] in /etc/systemd/network/*.network (2021 to 2024): commented
+#     out again, as it was before Armbian wrote it ([Match] and [Neighbor] entries are not touched)
+#   - ethaddr= and eth1addr= in armbianEnv.txt: firstrun only rewrites the lines that already
+#     exist, with a random address
+# Nothing is generated. The box keeps the address of its firmware or, when the firmware gives
+# none, the one systemd derives from the machine ID (MACAddressPolicy=persistent in
+# 99-default.link), which is why the machine ID reset above also makes that address unique.
+# A failure is counted and warned about, and never stops the installation.
+# ------------------------------------------------------------------------------
+log "Removing the MAC addresses fixed by Armbian from the target..."
+
+MAC_LITERAL='([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}'
+NM_MAC_REGEX="^[[:space:]]*cloned-mac-address=${MAC_LITERAL}[[:space:]]*\$"
+NETWORKD_MAC_REGEX="^[[:space:]]*MACAddress=${MAC_LITERAL}[[:space:]]*\$"
+ARMBIANENV_MAC_REGEX='^[[:space:]]*(ethaddr|eth1addr)='
+
+MAC_PINS_REMOVED=0
+MAC_PINS_FAILED=0
+
+NETPLAN_MAC_FILE="$MNT_TGT_ROOT/etc/netplan/20-eth-fixed-mac.yaml"
+
+if [ -f "$NETPLAN_MAC_FILE" ] && [ ! -L "$NETPLAN_MAC_FILE" ]; then
+
+    log_debug "Netplan file with fixed MACs: $(grep -i 'macaddress' "$NETPLAN_MAC_FILE" 2>/dev/null | xargs)"
+
+    if rm -f "$NETPLAN_MAC_FILE"; then
+        log "Removed /etc/netplan/20-eth-fixed-mac.yaml."
+        MAC_PINS_REMOVED=$(( MAC_PINS_REMOVED + 1 ))
+    else
+        log_warn "Could not remove /etc/netplan/20-eth-fixed-mac.yaml: the target keeps the MAC fixed on the source."
+        MAC_PINS_FAILED=$(( MAC_PINS_FAILED + 1 ))
+    fi
+
+fi
+
+for MAC_PIN_FILE in "$MNT_TGT_ROOT"/etc/NetworkManager/system-connections/*; do
+
+    [ -f "$MAC_PIN_FILE" ] && [ ! -L "$MAC_PIN_FILE" ] || continue
+
+    if grep -qE "$NM_MAC_REGEX" "$MAC_PIN_FILE"; then
+
+        log_debug "NetworkManager profile with a fixed MAC (${MAC_PIN_FILE#"$MNT_TGT_ROOT"}): $(grep -E "$NM_MAC_REGEX" "$MAC_PIN_FILE" | xargs)"
+
+        if sed -i -E "/$NM_MAC_REGEX/d" "$MAC_PIN_FILE"; then
+            log "Removed cloned-mac-address from ${MAC_PIN_FILE#"$MNT_TGT_ROOT"}."
+            MAC_PINS_REMOVED=$(( MAC_PINS_REMOVED + 1 ))
+        else
+            log_warn "Could not edit ${MAC_PIN_FILE#"$MNT_TGT_ROOT"}: the target keeps the MAC fixed on the source."
+            MAC_PINS_FAILED=$(( MAC_PINS_FAILED + 1 ))
+        fi
+
+    fi
+
+done
+
+for MAC_PIN_FILE in "$MNT_TGT_ROOT"/etc/systemd/network/*.network; do
+
+    [ -f "$MAC_PIN_FILE" ] && [ ! -L "$MAC_PIN_FILE" ] || continue
+
+    if sed -n '/^\[Link\][[:space:]]*$/,/^\[/p' "$MAC_PIN_FILE" | grep -qE "$NETWORKD_MAC_REGEX"; then
+
+        log_debug "systemd-networkd file with a fixed MAC (${MAC_PIN_FILE#"$MNT_TGT_ROOT"}): $(sed -n '/^\[Link\][[:space:]]*$/,/^\[/p' "$MAC_PIN_FILE" | grep -E "$NETWORKD_MAC_REGEX" | xargs)"
+
+        if sed -i -E "/^\[Link\][[:space:]]*\$/,/^\[/ s/$NETWORKD_MAC_REGEX/#MACAddress=/" "$MAC_PIN_FILE"; then
+            log "Commented out MACAddress in ${MAC_PIN_FILE#"$MNT_TGT_ROOT"}."
+            MAC_PINS_REMOVED=$(( MAC_PINS_REMOVED + 1 ))
+        else
+            log_warn "Could not edit ${MAC_PIN_FILE#"$MNT_TGT_ROOT"}: the target keeps the MAC fixed on the source."
+            MAC_PINS_FAILED=$(( MAC_PINS_FAILED + 1 ))
+        fi
+
+    fi
+
+done
+
+if [ -f "$ARMBIANENV_FILE" ] && grep -qE "$ARMBIANENV_MAC_REGEX" "$ARMBIANENV_FILE"; then
+
+    log_debug "armbianEnv.txt with fixed MACs: $(grep -E "$ARMBIANENV_MAC_REGEX" "$ARMBIANENV_FILE" | xargs)"
+
+    if sed -i -E "/$ARMBIANENV_MAC_REGEX/d" "$ARMBIANENV_FILE"; then
+        log "Removed ethaddr and eth1addr from armbianEnv.txt."
+        MAC_PINS_REMOVED=$(( MAC_PINS_REMOVED + 1 ))
+    else
+        log_warn "Could not edit armbianEnv.txt: the target keeps the MAC fixed on the source."
+        MAC_PINS_FAILED=$(( MAC_PINS_FAILED + 1 ))
+    fi
+
+fi
+
+MAC_RESET_STATUS="none"
+
+[ "$MAC_PINS_REMOVED" -gt 0 ] && MAC_RESET_STATUS="removed"
+[ "$MAC_PINS_FAILED" -gt 0 ] && MAC_RESET_STATUS="failed"
+
+log "MAC pins: $MAC_PINS_REMOVED removed, $MAC_PINS_FAILED failed."
+
+# Check only, nothing is changed. A box whose firmware gives no MAC address depends on the
+# MACAddressPolicy of the target: persistent (the default of systemd) makes udev derive the address
+# from the machine ID. Without it the kernel would draw a random address at every boot. A file in
+# /etc hides the one with the same name in /usr/lib, and 99-default.link is the generic one
+MAC_DEFAULT_POLICY=""
+
+for MAC_LINK_FILE in "$MNT_TGT_ROOT"/etc/systemd/network/*.link "$MNT_TGT_ROOT"/usr/lib/systemd/network/*.link; do
+
+    [ -f "$MAC_LINK_FILE" ] || continue
+
+    case "$MAC_LINK_FILE" in
+        "$MNT_TGT_ROOT"/usr/lib/*)
+            [ -e "$MNT_TGT_ROOT/etc/systemd/network/${MAC_LINK_FILE##*/}" ] && continue
+            ;;
+    esac
+
+    MAC_POLICY=$(grep -E '^[[:space:]]*MACAddressPolicy=' "$MAC_LINK_FILE" | tail -1 | cut -d'=' -f2 | xargs)
+
+    [ -n "$MAC_POLICY" ] || continue
+
+    log_debug "MACAddressPolicy=$MAC_POLICY in ${MAC_LINK_FILE#"$MNT_TGT_ROOT"}"
+
+    [ "${MAC_LINK_FILE##*/}" = "99-default.link" ] && MAC_DEFAULT_POLICY="$MAC_POLICY"
+
+done
+
+if [ "$MAC_DEFAULT_POLICY" != "persistent" ]; then
+    log_warn "99-default.link of the target has no MACAddressPolicy=persistent: a box without a MAC address from the firmware may get a random one at every boot."
 fi
 
 # ------------------------------------------------------------------------------
@@ -3747,6 +3895,7 @@ log "Asset Injection: $ASSET_INJECTION"
 log "Old fstab: $FSTAB_BACKUP_STATUS"
 log "SSH Host Keys: $SSH_RESET_STATUS"
 log "Machine ID Reset: $MACHINE_ID_RESET_STATUS"
+log "MAC Pins: $MAC_RESET_STATUS ($MAC_PINS_REMOVED removed, $MAC_PINS_FAILED failed)"
 log "Disk Wipe: $WIPE_RESULT"
 log_debug "Installation end time: $(date '+%Y-%m-%d %H:%M:%S')"
 log_debug "Log file location: $TEMP_LOG"
@@ -3781,15 +3930,29 @@ esac
 
 if [ "$MACHINE_ID_RESET_STATUS" = "ok" ]; then
 
-    DIALOG_NOTICE+="\nThe machine ID is new (generated at the first boot): the DHCP lease, and so the IP address, may change.\n"
-    PLAIN_NOTICE+=$'The machine ID is new (generated at the first boot): the DHCP lease, and so the IP\naddress, may change.\n\n'
+    DIALOG_NOTICE+="\nThe machine ID is new (generated at the first boot): the DHCP lease, and so the IP address, may change. If the firmware of the box gives no MAC address, the MAC address changes too: systemd derives it from the machine ID.\n"
+    PLAIN_NOTICE+=$'The machine ID is new (generated at the first boot): the DHCP lease, and so the IP\naddress, may change. If the firmware of the box gives no MAC address, the MAC address changes\ntoo: systemd derives it from the machine ID.\n\n'
 
 else
 
-    DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the machine ID was NOT reset: the box keeps the ID of the source. After the first boot, on the box, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n"
-    PLAIN_NOTICE+=$'WARNING: the machine ID was NOT reset: the box keeps the ID of the source.\nAfter the first boot, on the box, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n\n'
+    DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the machine ID was NOT reset: the box keeps the ID of the source and, if its firmware gives no MAC address, the MAC address derived from it. After the first boot, on the box, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n"
+    PLAIN_NOTICE+=$'WARNING: the machine ID was NOT reset: the box keeps the ID of the source and, if its firmware\ngives no MAC address, the MAC address derived from it.\nAfter the first boot, on the box, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n\n'
 
 fi
+
+case "$MAC_RESET_STATUS" in
+
+    removed)
+        DIALOG_NOTICE+="\n\ZbMAC address:\Zn Armbian had fixed a MAC address on the installation media. It was removed: the box uses the address of its firmware or, if the firmware gives none, the one systemd derives from the new machine ID. A DHCP reservation made for the old address no longer applies.\n"
+        PLAIN_NOTICE+=$'MAC address: Armbian had fixed a MAC address on the installation media. It was removed:\nthe box uses the address of its firmware or, if the firmware gives none, the one systemd\nderives from the new machine ID. A DHCP reservation made for the old address no longer applies.\n\n'
+        ;;
+
+    failed)
+        DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn a MAC address fixed by Armbian could not be removed: the box may share its MAC address with other boxes installed from this media. The log says which files. After the first boot, on the box, as root:\n  rm -f /etc/netplan/20-eth-fixed-mac.yaml\n  sed -i '/^cloned-mac-address=/d' /etc/NetworkManager/system-connections/*\n  sed -i '/^ethaddr=/d;/^eth1addr=/d' /boot/armbianEnv.txt\n"
+        PLAIN_NOTICE+=$'WARNING: a MAC address fixed by Armbian could not be removed: the box may share its MAC\naddress with other boxes installed from this media. The log says which files. After the first\nboot, on the box, as root:\n  rm -f /etc/netplan/20-eth-fixed-mac.yaml\n  sed -i \'/^cloned-mac-address=/d\' /etc/NetworkManager/system-connections/*\n  sed -i \'/^ethaddr=/d;/^eth1addr=/d\' /boot/armbianEnv.txt\n\n'
+        ;;
+
+esac
 
 # fstab: the new one mounts only /, /boot and /tmp (see FSTAB CONFIGURATION)
 case "$FSTAB_BACKUP_STATUS" in
@@ -3815,7 +3978,7 @@ if [ "$WIPE_RESULT" = "partial" ]; then
 
 fi
 
-dialog_size 26 75
+dialog_size 32 75
 
 dialog --colors \
        --backtitle "$BACKTITLE" \
