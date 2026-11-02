@@ -26,7 +26,11 @@ cd / || exit 1
 #   - dialog: TUI dialogs for user interaction
 #   - dosfstools: FAT32 filesystem tools (mkfs.vfat)
 #   - e2fsprogs: ext4 filesystem tools (mkfs.ext4)
-#   - util-linux: Provides lsblk, blkid, flock, dmesg, mount, umount
+#   - util-linux: Provides lsblk, blkid, blockdev, findmnt, flock, dmesg, wipefs and blkdiscard
+#                 (mount, umount and swapoff come from the package mount on Debian/Ubuntu,
+#                 a required package that is always installed). blkdiscard is the only one
+#                 that is optional: without it the wipe uses plain writes (dd) only, and the
+#                 wipe mode dialog shows the fast erase as not available.
 #   - fdisk: Partition table editor (standalone pkg on Debian 11+; binary ships
 #            with util-linux on older Ubuntu — checked by binary, not by package)
 #   - parted: Provides partprobe to notify kernel of partition changes
@@ -38,6 +42,14 @@ cd / || exit 1
 #                  The tool in use is stored in $GZ.
 #   - rsync: Efficient file synchronization
 #   - udev: Provides udevadm
+#
+# Not in DEPENDENCIES, on purpose:
+#   - coreutils, grep, sed, awk, findutils, diffutils, dpkg and apt: essential or required packages
+#     of Debian and Ubuntu, always present.
+#   - procps (free, uptime) and systemd (poweroff): used only for the log and for the final power
+#     off, never in the middle of an installation.
+#   - openssh-client (ssh-keygen): optional, the installer looks for it before using it.
+# Every command that is needed is checked by name in COMMAND CHECK, before the lock.
 # ------------------------------------------------------------------------------
 DEPENDENCIES=(pv ncurses-bin dialog dosfstools e2fsprogs util-linux parted rsync udev)
 
@@ -143,6 +155,35 @@ if [ -z "$GZ" ]; then
 fi
 
 echo "Using $GZ for ASSET_FILE decompression."
+
+# ------------------------------------------------------------------------------
+# COMMAND CHECK
+# The package check above (dpkg) does not prove that the commands can be run: many of them live in
+# sbin directories, which are missing from the PATH of a shell started with "su" (without "-"), and
+# the installer would only notice it in the middle of the installation, after the disk was wiped.
+# Every command the installer needs is checked here, before anything is touched. Not checked:
+# pigz and gzip (the compression tool selection above exits if none works), blkdiscard and
+# ssh-keygen (optional, the installer looks for them before using them) and the commands of the
+# packages that are always installed (coreutils, grep, sed, findutils, ...).
+# ------------------------------------------------------------------------------
+REQUIRED_COMMANDS=(awk blkid blockdev clear cmp dialog dmesg fdisk findmnt flock lsblk mkfs.ext4 mkfs.vfat mount partprobe pv rsync swapoff tput udevadm umount wipefs)
+
+MISSING_COMMANDS=()
+
+for cmd in "${REQUIRED_COMMANDS[@]}"; do
+
+    command -v "$cmd" &>/dev/null || MISSING_COMMANDS+=("$cmd")
+
+done
+
+if [ ${#MISSING_COMMANDS[@]} -ne 0 ]; then
+
+    echo "CRITICAL ERROR: command(s) not found: ${MISSING_COMMANDS[*]}"
+    echo "If the packages are installed, the PATH of this shell may lack /sbin and /usr/sbin."
+    echo "Run the installer with sudo (or start the shell with 'su -') and try again."
+    exit 1
+
+fi
 
 # ------------------------------------------------------------------------------
 # SINGLE INSTANCE LOCK
@@ -1936,6 +1977,10 @@ choose_wipe_mode() {
     local choice
 
     WIPE_FAST=$(wipe_fast_method "$TARGET_DISK")
+
+    if [ "$WIPE_FAST" = "none" ] && ! command -v blkdiscard &>/dev/null; then
+        log_warn "blkdiscard not found: the fast erase is not available and the wipe will use plain writes (dd)."
+    fi
 
     case "$WIPE_FAST" in
         zeroout) fast_text="hardware zeroing (seconds)" ;;
