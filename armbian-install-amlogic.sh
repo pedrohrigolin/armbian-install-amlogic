@@ -4065,3 +4065,6 @@ else
     fi
 
 fi
+
+# The installation finished: the exit status must not depend on the last command of the block above
+exit 0
