@@ -34,12 +34,60 @@ if [ ! -f "$IMAGE_FILE" ]; then
 fi
 
 # ------------------------------------------------------------------------------
+# COMPRESSED IMAGE CHECK
+# Images are usually downloaded compressed (.img.xz). A compressed file attaches to a loop device
+# without any error but has no partitions, so the failure would only show up later, as "no ext4
+# partition found". The type is read from the first bytes of the file, not from its name.
+# ------------------------------------------------------------------------------
+IMAGE_MAGIC=$(head -c 6 "$IMAGE_FILE" 2>/dev/null | od -An -tx1 | tr -d ' \n')
+IMAGE_COMPRESSION=""
+IMAGE_DECOMPRESS=""
+
+case "$IMAGE_MAGIC" in
+    fd377a585a00)
+        IMAGE_COMPRESSION="xz"
+        IMAGE_DECOMPRESS="xz -dk"
+        ;;
+    1f8b*)
+        IMAGE_COMPRESSION="gzip"
+        IMAGE_DECOMPRESS="gzip -dk"
+        ;;
+    425a68*)
+        IMAGE_COMPRESSION="bzip2"
+        IMAGE_DECOMPRESS="bzip2 -dk"
+        ;;
+    28b52ffd*)
+        IMAGE_COMPRESSION="zstd"
+        IMAGE_DECOMPRESS="zstd -dk"
+        ;;
+    504b0304*)
+        IMAGE_COMPRESSION="zip"
+        IMAGE_DECOMPRESS="unzip"
+        ;;
+    377abcaf271c)
+        IMAGE_COMPRESSION="7z"
+        IMAGE_DECOMPRESS="7z x"
+        ;;
+esac
+
+if [ -n "$IMAGE_COMPRESSION" ]; then
+    echo "ERROR: $IMAGE_FILE is a $IMAGE_COMPRESSION compressed file, not a disk image."
+    echo ""
+    echo "Decompress it first and use the resulting .img file, for example:"
+    echo "  $IMAGE_DECOMPRESS \"$IMAGE_FILE\""
+    exit 1
+fi
+
+# ------------------------------------------------------------------------------
 # SOURCE DIRECTORY
 # ------------------------------------------------------------------------------
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_SCRIPT="${SCRIPT_DIR}/armbian-install-amlogic.sh"
 SRC_PROFILES_DIR="${SCRIPT_DIR}/armbian-install-amlogic/profiles"
 SRC_ASSETS_DIR="${SCRIPT_DIR}/armbian-install-amlogic/assets"
+SRC_EXTRAS_DIR="${SCRIPT_DIR}/armbian-install-amlogic/extras"
+SRC_WARNING="${SRC_EXTRAS_DIR}/installer-warning"
+SRC_MOTD="${SRC_EXTRAS_DIR}/motd-notice"
 
 # ------------------------------------------------------------------------------
 # DESTINATION PATHS (inside the image)
@@ -48,6 +96,14 @@ DEST_BIN="/usr/bin/armbian-install-amlogic"
 DEST_BASE="/etc/armbian-install-amlogic"
 DEST_PROFILES_DIR="${DEST_BASE}/profiles"
 DEST_ASSETS_DIR="${DEST_BASE}/assets"
+
+# The warning goes to /usr/local/bin, which comes before /usr/bin and /usr/sbin in the PATH: the
+# installer of Armbian is not touched. Each file carries a marker, so that only files installed by
+# this script are ever replaced
+DEST_WARNING_DIR="/usr/local/bin"
+DEST_MOTD="/etc/update-motd.d/36-armbian-install-amlogic"
+WARNING_MARKER="armbian-install-amlogic-wrapper"
+MOTD_MARKER="armbian-install-amlogic-motd"
 
 # ------------------------------------------------------------------------------
 # LOGGING
@@ -69,6 +125,10 @@ log_error() {
     echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [ERROR] $1" >> "$TEMP_LOG"
 }
 
+log_warn() {
+    echo -e "[$(date '+%Y-%m-%d %H:%M:%S')] [WARN]  $1" >> "$TEMP_LOG"
+}
+
 log_header() {
     echo -e "\n================================================================================" >> "$TEMP_LOG"
     echo -e "   $1" >> "$TEMP_LOG"
@@ -78,6 +138,311 @@ log_header() {
 log_header "New Image Installer Session: $(date '+%d/%m/%Y %H:%M:%S')"
 log "Script directory: $SCRIPT_DIR"
 log "Target image: $IMAGE_FILE"
+
+# ------------------------------------------------------------------------------
+# TERMINAL AND DIALOG SIZE
+# The same functions of armbian-install-amlogic: every dialog is sized from the terminal it runs in
+# ------------------------------------------------------------------------------
+
+# Dialog sizing (see dialog_size). The margin leaves room for the backtitle, the shadow of the box and
+# some padding: measured with dialog, 6 rows and 8 columns leave at least one free line above and below
+# the box and three free columns at its left. The minimum keeps the result usable on a tiny terminal.
+DIALOG_MARGIN_ROWS=6
+DIALOG_MARGIN_COLS=8
+DIALOG_MIN_ROWS=10
+DIALOG_MIN_COLS=40
+DIALOG_SIZE=()
+
+# Size of the terminal, set by get_terminal_size; the fallback is used when it cannot be measured
+TERMINAL_FALLBACK_ROWS=24
+TERMINAL_FALLBACK_COLS=80
+TERMINAL_ROWS=0
+TERMINAL_COLS=0
+TERMINAL_SIZE_WARNED=0
+
+# Measures the terminal and sets TERMINAL_ROWS and TERMINAL_COLS. stty reads the terminal of stdin, and
+# /dev/tty covers a stdin that was redirected. A size is accepted only when both numbers are positive
+# (a serial console often reports 0 0). When nothing works, the fallback size is set, the failure is
+# logged (only once per run, the size is measured again at every call) and 1 is returned.
+get_terminal_size() {
+
+    local method
+    local size
+    local rows
+    local cols
+
+    for method in stty_stdin stty_tty environment; do
+
+        case "$method" in
+            stty_stdin)     size=$(stty size 2>/dev/null) ;;
+            stty_tty)       size=$( { stty size < /dev/tty; } 2>/dev/null) ;;
+            environment)    size="${LINES:-} ${COLUMNS:-}" ;;
+        esac
+
+        read -r rows cols <<< "$size"
+
+        if [[ "$rows" =~ ^[0-9]{1,6}$ && "$cols" =~ ^[0-9]{1,6}$ ]] && [ "$((10#$rows))" -gt 0 ] && [ "$((10#$cols))" -gt 0 ]; then
+
+            TERMINAL_ROWS=$(( 10#$rows ))
+            TERMINAL_COLS=$(( 10#$cols ))
+
+            return 0
+
+        fi
+
+    done
+
+    TERMINAL_ROWS=$TERMINAL_FALLBACK_ROWS
+    TERMINAL_COLS=$TERMINAL_FALLBACK_COLS
+
+    if [ "$TERMINAL_SIZE_WARNED" -eq 0 ]; then
+
+        TERMINAL_SIZE_WARNED=1
+        log_warn "Could not measure the terminal: using ${TERMINAL_ROWS}x${TERMINAL_COLS} for the size of the dialogs."
+
+    fi
+
+    return 1
+
+}
+
+# Chooses the size of a dialog from the maximum the caller wants and from the size of the terminal.
+# The terminal minus a margin (DIALOG_MARGIN_ROWS and DIALOG_MARGIN_COLS) is the largest size a dialog
+# gets. Each dimension is decided on its own:
+#   - a number that fits is kept; a number that does not fit becomes the size that fits
+#   - auto, a missing or an invalid value becomes the size that fits (an invalid one is also logged)
+#   - 0 is passed as it is: dialog sizes that dimension by itself, with no margin
+# The optional third value is the height of the list of a menu, checklist or radiolist. When the height
+# had to be reduced, the list is reduced in the same proportion (never below 1 line). With auto, the list
+# is the height of the dialog minus 8, as in the build script of Armbian; a number is also kept within it
+# when the height is auto.
+# Arguments: $1 - height; $2 - width; $3 - height of the list (optional).
+# Sets DIALOG_SIZE (array): height, width and, when a third value was given, the height of the list.
+# Use it as "${DIALOG_SIZE[@]}" right after the call.
+dialog_size() {
+
+    local -a requested=("${1:-}" "${2:-}" "${3:-}")
+    local -a names=("height" "width" "list height")
+    local -a kind=()
+    local -a value=()
+    local avail_h
+    local avail_w
+    local h
+    local w
+    local l
+    local asked
+    local i
+
+    for i in 0 1 2; do
+
+        if [ -z "${requested[i]}" ] || [ "${requested[i]}" = "auto" ]; then
+
+            kind[i]="auto"
+
+        elif [[ "${requested[i]}" =~ ^[0-9]{1,6}$ ]]; then
+
+            value[i]=$(( 10#${requested[i]} ))
+            kind[i]="num"
+            [ "${value[i]}" -eq 0 ] && kind[i]="zero"
+
+        else
+
+            kind[i]="auto"
+            log_warn "dialog_size: invalid ${names[i]} '${requested[i]}': using the calculated size."
+
+        fi
+
+    done
+
+    get_terminal_size
+
+    avail_h=$(( TERMINAL_ROWS - DIALOG_MARGIN_ROWS ))
+    avail_w=$(( TERMINAL_COLS - DIALOG_MARGIN_COLS ))
+
+    [ "$avail_h" -lt "$DIALOG_MIN_ROWS" ] && avail_h=$DIALOG_MIN_ROWS
+    [ "$avail_w" -lt "$DIALOG_MIN_COLS" ] && avail_w=$DIALOG_MIN_COLS
+
+    case "${kind[0]}" in
+        zero)   h=0 ;;
+        num)    h=${value[0]}; [ "$h" -gt "$avail_h" ] && h=$avail_h ;;
+        *)      h=$avail_h ;;
+    esac
+
+    case "${kind[1]}" in
+        zero)   w=0 ;;
+        num)    w=${value[1]}; [ "$w" -gt "$avail_w" ] && w=$avail_w ;;
+        *)      w=$avail_w ;;
+    esac
+
+    DIALOG_SIZE=("$h" "$w")
+
+    if [ "$#" -ge 3 ]; then
+
+        case "${kind[2]}" in
+
+            zero)
+
+                l=0
+                ;;
+
+            num)
+
+                l=${value[2]}
+
+                if [ "${kind[0]}" = "num" ] && [ "$h" -lt "${value[0]}" ]; then
+
+                    # The height was reduced: the list follows in the same proportion
+                    l=$(( l * h / value[0] ))
+
+                elif [ "${kind[0]}" = "auto" ] && [ "$l" -gt $(( h - 8 )) ]; then
+
+                    l=$(( h - 8 ))
+
+                fi
+
+                [ "$l" -lt 1 ] && l=1
+                ;;
+
+            *)
+
+                l=0
+
+                if [ "$h" -ne 0 ]; then
+
+                    l=$(( h - 8 ))
+                    [ "$l" -lt 1 ] && l=1
+
+                fi
+                ;;
+
+        esac
+
+        DIALOG_SIZE+=("$l")
+
+    fi
+
+    asked="'${1:-}' '${2:-}'"
+    [ "$#" -ge 3 ] && asked+=" '$3'"
+
+    log_debug "dialog_size: terminal ${TERMINAL_ROWS}x${TERMINAL_COLS}, asked $asked, result ${DIALOG_SIZE[*]}"
+
+}
+
+# ------------------------------------------------------------------------------
+# HELPER FUNCTIONS
+# ------------------------------------------------------------------------------
+
+# Value of KEY in a profile (.conf), with or without quotes. Only the first line that is not a
+# comment counts
+profile_value() {
+
+    local line
+    local value
+
+    line=$(grep -m1 -E "^[[:space:]]*$1=" "$2") || return 0
+
+    value="${line#*=}"
+
+    case "$value" in
+        \"*)
+            value="${value#\"}"
+            value="${value%%\"*}"
+            ;;
+        \'*)
+            value="${value#\'}"
+            value="${value%%\'*}"
+            ;;
+        *)
+            value="${value%%[[:space:]#]*}"
+            ;;
+    esac
+
+    echo "$value"
+
+}
+
+# Installs the warning for the installer of Armbian and the login notice (armbian-install-amlogic/extras).
+# ROOT is the base of the system that receives them: empty for the running system, or the mount point
+# of an image. A warning is installed only for the installers that exist in the target
+# (armbian-install and nand-sata-install), and a file with the same name that was not installed by
+# this script is left untouched. Sets EXTRAS_REPORT (one line for each file, for the final dialog)
+# and counts the failures in INSTALL_ERRORS.
+install_extras() {
+
+    local root="$1"
+    local name
+    local dir
+    local found
+    local dest
+
+    EXTRAS_REPORT=""
+
+    for name in armbian-install nand-sata-install; do
+
+        found=0
+
+        for dir in /usr/bin /usr/sbin /bin /sbin; do
+
+            if [ -e "${root}${dir}/${name}" ] || [ -L "${root}${dir}/${name}" ]; then
+                found=1
+                break
+            fi
+
+        done
+
+        if [ "$found" -eq 0 ]; then
+            log "No $name in the target: its warning was not installed."
+            continue
+        fi
+
+        dest="${root}${DEST_WARNING_DIR}/${name}"
+
+        if { [ -e "$dest" ] || [ -L "$dest" ]; } && { [ -L "$dest" ] || ! grep -q "$WARNING_MARKER" "$dest"; }; then
+            log_warn "${DEST_WARNING_DIR}/${name} already exists and was not installed by this script: left untouched."
+            EXTRAS_REPORT+="\n  • ${name}: NOT installed (another ${DEST_WARNING_DIR}/${name} exists)"
+            continue
+        fi
+
+        mkdir -p "${root}${DEST_WARNING_DIR}" 2>>"$TEMP_LOG"
+
+        if cp "$SRC_WARNING" "$dest" 2>>"$TEMP_LOG" && chmod 755 "$dest" 2>>"$TEMP_LOG"; then
+            log "Warning installed: ${DEST_WARNING_DIR}/${name}"
+            EXTRAS_REPORT+="\n  • ${name}: warning installed"
+        else
+            log_error "Failed to install the warning ${DEST_WARNING_DIR}/${name}"
+            ((INSTALL_ERRORS++))
+        fi
+
+    done
+
+    dest="${root}${DEST_MOTD}"
+
+    if [ ! -d "${root}${DEST_MOTD%/*}" ]; then
+
+        log "No ${DEST_MOTD%/*} in the target: the login notice was not installed."
+
+    elif { [ -e "$dest" ] || [ -L "$dest" ]; } && { [ -L "$dest" ] || ! grep -q "$MOTD_MARKER" "$dest"; }; then
+
+        log_warn "${DEST_MOTD} already exists and was not installed by this script: left untouched."
+        EXTRAS_REPORT+="\n  • login notice: NOT installed (another ${DEST_MOTD##*/} exists)"
+
+    elif cp "$SRC_MOTD" "$dest" 2>>"$TEMP_LOG" && chmod 755 "$dest" 2>>"$TEMP_LOG"; then
+
+        log "Login notice installed: ${DEST_MOTD}"
+        EXTRAS_REPORT+="\n  • login notice installed"
+
+    else
+
+        log_error "Failed to install the login notice ${DEST_MOTD}"
+        ((INSTALL_ERRORS++))
+
+    fi
+
+    if [ -z "$EXTRAS_REPORT" ]; then
+        EXTRAS_REPORT="\n  • nothing: the target has none of the installers or update-motd.d"
+    fi
+
+}
 
 # ------------------------------------------------------------------------------
 # WORK DIRECTORY
@@ -90,19 +455,50 @@ LOOP_DEV=""
 # CLEANUP FUNCTION
 # ------------------------------------------------------------------------------
 cleanup() {
+
     # Only attempt unmount if the directory is actually mounted
     if mountpoint -q "$MNT_ROOTFS" 2>/dev/null; then
         umount "$MNT_ROOTFS" 2>/dev/null
         umount -l "$MNT_ROOTFS" 2>/dev/null
     fi
+
     if [ -n "$LOOP_DEV" ]; then
         losetup -d "$LOOP_DEV" 2>/dev/null
         log_debug "Loop device detached: $LOOP_DEV"
+        LOOP_DEV=""
     fi
-    [ -d "$WORK_DIR" ] && rm -rf "$WORK_DIR" 2>/dev/null
+
+    # The work directory is removed only if nothing is mounted on it: rm -rf must never reach the image
+    if mountpoint -q "$MNT_ROOTFS" 2>/dev/null; then
+        log_error "$MNT_ROOTFS is still mounted: $WORK_DIR was not removed."
+    elif [ -d "$WORK_DIR" ]; then
+        rm -rf "$WORK_DIR" 2>/dev/null
+    fi
+
 }
 
-trap 'tput cnorm; cleanup; clear; echo "Installer finished or interrupted."; exit' INT TERM EXIT
+on_exit() {
+
+    local rc=$?
+
+    # The signals are ignored until the end: a second Ctrl+C during the cleanup would leave a mount
+    # or a loop device behind
+    trap '' INT TERM HUP
+    trap - EXIT
+
+    tput cnorm
+    cleanup
+    clear
+    echo "Installer finished or interrupted."
+
+    exit "$rc"
+
+}
+
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # ------------------------------------------------------------------------------
 # DEPENDENCY CHECK
@@ -111,11 +507,18 @@ trap 'tput cnorm; cleanup; clear; echo "Installer finished or interrupted."; exi
 # ------------------------------------------------------------------------------
 MISSING_BINS=()
 
-command -v dialog  &>/dev/null || MISSING_BINS+=(dialog)
-command -v pigz    &>/dev/null || MISSING_BINS+=(pigz)
-command -v losetup &>/dev/null || MISSING_BINS+=(losetup)
-command -v blkid   &>/dev/null || MISSING_BINS+=(blkid)
-command -v fdisk   &>/dev/null || MISSING_BINS+=(fdisk)
+for bin in awk blkid clear dialog fdisk find losetup mount mountpoint stat sync tput umount; do
+    command -v "$bin" &>/dev/null || MISSING_BINS+=("$bin")
+done
+
+# pigz is faster and gzip is available almost everywhere: the same choice of armbian-install-amlogic
+if command -v pigz &>/dev/null; then
+    GZ="pigz"
+elif command -v gzip &>/dev/null; then
+    GZ="gzip"
+else
+    MISSING_BINS+=("pigz or gzip")
+fi
 
 if [ ${#MISSING_BINS[@]} -ne 0 ]; then
     echo "ERROR: The following required tools are missing on this system:"
@@ -127,35 +530,50 @@ if [ ${#MISSING_BINS[@]} -ne 0 ]; then
     exit 1
 fi
 
+log "Compression tool: $GZ"
+
 # ------------------------------------------------------------------------------
 # PRE-FLIGHT VALIDATION
 # ------------------------------------------------------------------------------
 log "Running pre-flight validation..."
 
 if [ ! -f "$SRC_SCRIPT" ]; then
+    dialog_size 10 60
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nInstaller script not found:\n  $SRC_SCRIPT\n\nEnsure you are running this from the repository root." 10 60
+        --msgbox "\nInstaller script not found:\n  $SRC_SCRIPT\n\nEnsure you are running this from the repository root." "${DIALOG_SIZE[@]}"
     log_error "Main script not found: $SRC_SCRIPT"
     exit 1
 fi
 
 if [ ! -d "$SRC_PROFILES_DIR" ]; then
+    dialog_size 10 60
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nProfiles directory not found:\n  $SRC_PROFILES_DIR" 10 60
+        --msgbox "\nProfiles directory not found:\n  $SRC_PROFILES_DIR" "${DIALOG_SIZE[@]}"
     log_error "Profiles directory not found: $SRC_PROFILES_DIR"
     exit 1
 fi
 
 if [ ! -d "$SRC_ASSETS_DIR" ]; then
+    dialog_size 10 60
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nAssets directory not found:\n  $SRC_ASSETS_DIR" 10 60
+        --msgbox "\nAssets directory not found:\n  $SRC_ASSETS_DIR" "${DIALOG_SIZE[@]}"
     log_error "Assets directory not found: $SRC_ASSETS_DIR"
+    exit 1
+fi
+
+if [ ! -f "$SRC_WARNING" ] || [ ! -f "$SRC_MOTD" ]; then
+    dialog_size 10 60
+    dialog --backtitle "$BACKTITLE" \
+        --title "Error" \
+        --ok-label "OK" \
+        --msgbox "\nExtras not found in:\n  $SRC_EXTRAS_DIR\n\nEnsure the repository structure is intact." "${DIALOG_SIZE[@]}"
+    log_error "Extras not found: $SRC_WARNING / $SRC_MOTD"
     exit 1
 fi
 
@@ -171,22 +589,24 @@ fi
 #   3. The first partition reporting TYPE="ext4" is selected as rootfs.
 #
 # blkid is used instead of lsblk because it reads the superblock directly from
-# the device, making it reliable regardless of kernel udev settling delays that
-# can cause lsblk to miss newly attached loop partitions.
+# the device, which does not depend on the udev database that lsblk uses. The device nodes
+# themselves can take a moment to show up, so udevadm settle and a short wait come first.
 # ------------------------------------------------------------------------------
+dialog_size 7 65
 dialog --backtitle "$BACKTITLE" \
     --title "Validating Image" \
-    --infobox "\nAttaching image as loop device...\n\n  $(basename "$IMAGE_FILE")" 7 65
+    --infobox "\nAttaching image as loop device...\n\n  $(basename "$IMAGE_FILE")" "${DIALOG_SIZE[@]}"
 
 log "Attaching image: $IMAGE_FILE"
 
 LOOP_DEV=$(losetup -fP --show "$IMAGE_FILE" 2>>"$TEMP_LOG")
 
 if [ $? -ne 0 ] || [ -z "$LOOP_DEV" ]; then
+    dialog_size 10 60
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nFailed to attach image as loop device.\n\nCheck the log for details:\n  $TEMP_LOG" 10 60
+        --msgbox "\nFailed to attach image as loop device.\n\nCheck the log for details:\n  $TEMP_LOG" "${DIALOG_SIZE[@]}"
     log_error "losetup failed for: $IMAGE_FILE"
     exit 1
 fi
@@ -194,6 +614,13 @@ fi
 log "Loop device attached: $LOOP_DEV"
 log_debug "Partition table:"
 fdisk -l "$LOOP_DEV" >> "$TEMP_LOG" 2>&1
+
+# The partition devices of a freshly attached loop device can take a moment to show up
+if command -v udevadm &>/dev/null; then
+    udevadm settle --timeout=30 2>>"$TEMP_LOG"
+fi
+
+sleep 5
 
 # Probe each partition with blkid and select the first ext4
 ROOTFS_PART=""
@@ -208,10 +635,11 @@ for part in "${LOOP_DEV}"p*; do
 done
 
 if [ -z "$ROOTFS_PART" ]; then
+    dialog_size 12 65
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nCould not identify a rootfs (ext4) partition in the image.\n\nThis installer expects a standard two-partition Armbian image.\nThe image may be unsupported or corrupt.\n\nCheck the log for details:\n  $TEMP_LOG" 12 65
+        --msgbox "\nCould not identify a rootfs (ext4) partition in the image.\n\nThis installer expects a standard two-partition Armbian image.\nThe image may be unsupported or corrupt.\n\nCheck the log for details:\n  $TEMP_LOG" "${DIALOG_SIZE[@]}"
     log_error "No ext4 partition found in $LOOP_DEV"
     exit 1
 fi
@@ -231,8 +659,8 @@ while IFS= read -r conf_file; do
 
     [ -f "$conf_file" ] || continue
 
-    board_name=$(grep 'BOARD_NAME=' "$conf_file" | cut -d'"' -f2)
-    env_file=$(grep 'ENV_FILE=' "$conf_file" | cut -d'"' -f2)
+    board_name=$(profile_value BOARD_NAME "$conf_file")
+    asset_file=$(profile_value ASSET_FILE "$conf_file")
 
     if [ -z "$board_name" ]; then
         board_name=$(basename "$conf_file" .conf)
@@ -240,8 +668,8 @@ while IFS= read -r conf_file; do
     fi
 
     asset_basename=""
-    if [ -n "$env_file" ]; then
-        asset_basename=$(basename "$env_file")
+    if [ -n "$asset_file" ]; then
+        asset_basename=$(basename "$asset_file")
     fi
 
     log_debug "Profile: $conf_file | BOARD_NAME=$board_name | asset=$asset_basename"
@@ -271,13 +699,14 @@ for i in "${!PROFILE_FILES[@]}"; do
     CHECKLIST_ITEMS+=("$i" "${PROFILE_NAMES[$i]}" "off")
 done
 
+dialog_size 20 70 10
 SELECTED_INDEXES=$(dialog --clear \
     --backtitle "$BACKTITLE" \
     --title "Select Device Profiles" \
     --ok-label "Next" \
     --cancel-label "Cancel" \
     --checklist "\nSelect the device profiles to inject into the image.\nUse SPACE to select, ENTER to confirm.\n" \
-    20 70 10 \
+    "${DIALOG_SIZE[@]}" \
     "${CHECKLIST_ITEMS[@]}" \
     2>&1 >/dev/tty)
 
@@ -290,10 +719,11 @@ if [ $EXIT_CODE -ne 0 ]; then
 fi
 
 if [ -z "$SELECTED_INDEXES" ]; then
+    dialog_size 7 45
     dialog --backtitle "$BACKTITLE" \
         --title "No Selection" \
         --ok-label "OK" \
-        --msgbox "\nNo profiles selected. Installation aborted." 7 45
+        --msgbox "\nNo profiles selected. Installation aborted." "${DIALOG_SIZE[@]}"
     log "No profiles selected. Exiting."
     exit 0
 fi
@@ -332,13 +762,14 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
 
     board_name="${PROFILE_NAMES[$idx]}"
 
+    dialog_size 14 65 2
     FORMAT_CHOICE=$(dialog --clear \
         --backtitle "$BACKTITLE" \
         --title "Asset Format — ${board_name}" \
         --ok-label "OK" \
         --cancel-label "Cancel" \
-        --radiolist "\nSelect the installation format for the U-Boot asset:\n\n  ${asset}\n" \
-        14 65 2 \
+        --radiolist "\nSelect the installation format for the board asset:\n\n  ${asset}\n" \
+        "${DIALOG_SIZE[@]}" \
         "gz"  "Compressed   (.img.gz) — recommended, saves disk space" "on" \
         "img" "Decompressed (.img)    — larger, no decompression overhead" "off" \
         2>&1 >/dev/tty)
@@ -373,12 +804,13 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
     SUMMARY+="\n  • ${name} — ${fmt_label}"
 done
 
+dialog_size 22 70
 dialog --backtitle "$BACKTITLE" \
     --title "Confirm Injection" \
     --yes-label "Inject" \
     --no-label "Cancel" \
-    --yesno "\nThe following profiles will be injected into:\n  $(basename "$IMAGE_FILE")\n\nRootfs partition: ${ROOTFS_PART}\n\nProfiles:${SUMMARY}\n" \
-    20 70
+    --yesno "\nThe following profiles will be injected into:\n  $(basename "$IMAGE_FILE")\n\nRootfs partition: ${ROOTFS_PART}\n\nProfiles:${SUMMARY}\n\nAlso: the warning for armbian-install and\nnand-sata-install (if present) and a login notice.\n" \
+    "${DIALOG_SIZE[@]}"
 
 if [ $? -ne 0 ]; then
     log "Installation cancelled by user at confirmation."
@@ -390,24 +822,89 @@ fi
 # ------------------------------------------------------------------------------
 log_header "Injection"
 
+dialog_size 6 55
 dialog --backtitle "$BACKTITLE" \
     --title "Injecting" \
-    --infobox "\nMounting rootfs partition...\n  $ROOTFS_PART" 6 55
+    --infobox "\nMounting rootfs partition...\n  $ROOTFS_PART" "${DIALOG_SIZE[@]}"
 
 mkdir -p "$MNT_ROOTFS"
 
 mount "$ROOTFS_PART" "$MNT_ROOTFS" 2>>"$TEMP_LOG"
 
 if [ $? -ne 0 ]; then
+    dialog_size 10 60
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nFailed to mount rootfs partition:\n  $ROOTFS_PART\n\nCheck the log:\n  $TEMP_LOG" 10 60
+        --msgbox "\nFailed to mount rootfs partition:\n  $ROOTFS_PART\n\nCheck the log:\n  $TEMP_LOG" "${DIALOG_SIZE[@]}"
     log_error "Failed to mount $ROOTFS_PART at $MNT_ROOTFS"
     exit 1
 fi
 
 log "Rootfs mounted at: $MNT_ROOTFS"
+
+# ------------------------------------------------------------------------------
+# FREE SPACE CHECK
+# The rootfs of an Armbian image has little free space, and a .img asset takes about 132 MiB. The
+# space needed is added up before anything is copied, so that the image is never left half written.
+# The blocks reserved for root count as free, because this script runs as root.
+# ------------------------------------------------------------------------------
+log "Checking the free space of the rootfs..."
+
+# Margin for the profiles, the extras and the metadata of the filesystem, plus the main script
+NEEDED_BYTES=$(( 1048576 + $(stat -c %s "$SRC_SCRIPT") ))
+SIZE_UNKNOWN=""
+
+for idx in "${BOARD_IDX_ARRAY[@]}"; do
+
+    [ "${BOARD_FORMAT[$idx]}" = "none" ] && continue
+
+    asset_basename="${PROFILE_ASSETS[$idx]}"
+    src_img="${SRC_ASSETS_DIR}/${asset_basename}"
+    src_gz="${SRC_ASSETS_DIR}/${asset_basename}.gz"
+    asset_bytes=0
+
+    if [ "${BOARD_FORMAT[$idx]}" = "gz" ] && [ -f "$src_gz" ]; then
+
+        asset_bytes=$(stat -c %s "$src_gz")
+
+    elif [ -f "$src_img" ]; then
+
+        # Copied as it is or compressed: the compressed file is never larger than this
+        asset_bytes=$(stat -c %s "$src_img")
+
+    elif [ -f "$src_gz" ]; then
+
+        # Only the .gz exists and the .img was asked for: the size once decompressed
+        asset_bytes=$("$GZ" -l "$src_gz" 2>/dev/null | awk 'NR==2 {print $2}')
+
+        if ! [[ "$asset_bytes" =~ ^[0-9]+$ ]]; then
+            asset_bytes=0
+            SIZE_UNKNOWN+=" ${asset_basename}"
+        fi
+
+    fi
+
+    NEEDED_BYTES=$(( NEEDED_BYTES + asset_bytes ))
+
+done
+
+read -r FS_BLOCK_SIZE FS_FREE_BLOCKS < <(stat -f -c '%S %f' "$MNT_ROOTFS")
+FREE_BYTES=$(( FS_BLOCK_SIZE * FS_FREE_BLOCKS ))
+
+log "Space needed: $NEEDED_BYTES bytes | free in the rootfs: $FREE_BYTES bytes"
+
+[ -n "$SIZE_UNKNOWN" ] && log_warn "Could not read the decompressed size of:${SIZE_UNKNOWN}. The check does not count it."
+
+if [ "$NEEDED_BYTES" -gt "$FREE_BYTES" ]; then
+    dialog_size 12 60
+    dialog --backtitle "$BACKTITLE" \
+        --title "Error" \
+        --ok-label "OK" \
+        --msgbox "\nNot enough free space in the rootfs of the image.\n\n  Needed:    $(( (NEEDED_BYTES + 1048575) / 1048576 )) MiB\n  Available: $(( FREE_BYTES / 1048576 )) MiB\n\nThe compressed format (.img.gz) takes less space." "${DIALOG_SIZE[@]}"
+    log_error "Not enough free space in the image: needed $NEEDED_BYTES bytes, free $FREE_BYTES bytes."
+    exit 1
+fi
 
 MNT_DEST_BIN="${MNT_ROOTFS}${DEST_BIN}"
 MNT_DEST_PROFILES="${MNT_ROOTFS}${DEST_PROFILES_DIR}"
@@ -420,10 +917,11 @@ mkdir -p "$(dirname "$MNT_DEST_BIN")"
 log "Injecting main script: $SRC_SCRIPT -> $MNT_DEST_BIN"
 cp "$SRC_SCRIPT" "$MNT_DEST_BIN" && chmod +x "$MNT_DEST_BIN"
 if [ $? -ne 0 ]; then
+    dialog_size 8 55
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
-        --msgbox "\nFailed to inject main script into image." 8 55
+        --msgbox "\nFailed to inject main script into image." "${DIALOG_SIZE[@]}"
     log_error "Failed to copy main script to $MNT_DEST_BIN"
     exit 1
 fi
@@ -443,9 +941,10 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
     fmt="${BOARD_FORMAT[$idx]}"
     board_name="${PROFILE_NAMES[$idx]}"
 
+    dialog_size 5 55
     dialog --backtitle "$BACKTITLE" \
         --title "Injecting" \
-        --infobox "\nInjecting profile: ${board_name}..." 5 55
+        --infobox "\nInjecting profile: ${board_name}..." "${DIALOG_SIZE[@]}"
 
     log "Copying profile: $conf_file -> $MNT_DEST_PROFILES/$conf_basename"
     cp "$conf_file" "$MNT_DEST_PROFILES/$conf_basename"
@@ -473,10 +972,11 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
             fi
         elif [ -f "$src_img" ]; then
             log "Asset .gz not found, compressing from .img: $src_img"
+            dialog_size 6 55
             dialog --backtitle "$BACKTITLE" \
                 --title "Injecting" \
-                --infobox "\nCompressing asset for ${board_name}...\nThis may take a moment." 6 55
-            pigz -9 -c "$src_img" > "$MNT_DEST_ASSETS/${asset_basename}.gz"
+                --infobox "\nCompressing asset for ${board_name}...\nThis may take a moment." "${DIALOG_SIZE[@]}"
+            "$GZ" -9 -c "$src_img" > "$MNT_DEST_ASSETS/${asset_basename}.gz"
             if [ $? -ne 0 ]; then
                 log_error "Failed to compress asset: $src_img"
                 ((INSTALL_ERRORS++))
@@ -500,10 +1000,11 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
             fi
         elif [ -f "$src_gz" ]; then
             log "Asset .img not found, decompressing from .gz: $src_gz"
+            dialog_size 6 55
             dialog --backtitle "$BACKTITLE" \
                 --title "Injecting" \
-                --infobox "\nDecompressing asset for ${board_name}...\nThis may take a moment." 6 55
-            pigz -dc "$src_gz" > "$MNT_DEST_ASSETS/${asset_basename}"
+                --infobox "\nDecompressing asset for ${board_name}...\nThis may take a moment." "${DIALOG_SIZE[@]}"
+            "$GZ" -dc "$src_gz" > "$MNT_DEST_ASSETS/${asset_basename}"
             if [ $? -ne 0 ]; then
                 log_error "Failed to decompress asset: $src_gz"
                 ((INSTALL_ERRORS++))
@@ -521,38 +1022,71 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
 
 done
 
+log "Installing the warning for the installer of Armbian and the login notice..."
+install_extras "$MNT_ROOTFS"
+
 log "Setting permissions on $MNT_DEST_ASSETS and $MNT_DEST_PROFILES..."
 chmod -R 755 "$MNT_ROOTFS$DEST_BASE"
 find "$MNT_ROOTFS$DEST_BASE" -type f -exec chmod 644 {} \;
 
 # Sync before unmount
+dialog_size 5 40
 dialog --backtitle "$BACKTITLE" \
     --title "Injecting" \
-    --infobox "\nFlushing writes to image..." 5 40
+    --infobox "\nFlushing writes to image..." "${DIALOG_SIZE[@]}"
 
 log "Syncing filesystem..."
 sync
 
 log "Unmounting rootfs..."
-umount "$MNT_ROOTFS" 2>>"$TEMP_LOG"
-losetup -d "$LOOP_DEV" 2>>"$TEMP_LOG"
-LOOP_DEV=""
+
+UMOUNT_OK=0
+
+for attempt in 1 2 3; do
+
+    if umount "$MNT_ROOTFS" 2>>"$TEMP_LOG"; then
+        UMOUNT_OK=1
+        break
+    fi
+
+    log_debug "Unmount attempt $attempt failed."
+    sleep 2
+
+done
+
+if [ "$UMOUNT_OK" -ne 1 ]; then
+    dialog_size 12 60
+    dialog --backtitle "$BACKTITLE" \
+        --title "Error" \
+        --ok-label "OK" \
+        --msgbox "\nCould not unmount the image.\n\nThe image may be incomplete: do not use it.\nRun the injection again.\n\nCheck the log:\n  $TEMP_LOG" "${DIALOG_SIZE[@]}"
+    log_error "Failed to unmount $MNT_ROOTFS after 3 attempts. The image may be incomplete."
+    exit 1
+fi
+
+if losetup -d "$LOOP_DEV" 2>>"$TEMP_LOG"; then
+    LOOP_DEV=""
+else
+    log_warn "Could not detach $LOOP_DEV now: it will be tried again on exit."
+fi
 
 # ------------------------------------------------------------------------------
 # RESULT
 # ------------------------------------------------------------------------------
 if [ $INSTALL_ERRORS -gt 0 ]; then
+    dialog_size 10 60
     dialog --backtitle "$BACKTITLE" \
         --title "Injection Completed with Errors" \
         --ok-label "OK" \
-        --msgbox "\nInjection completed with ${INSTALL_ERRORS} error(s).\n\nCheck the log for details:\n  $TEMP_LOG" 10 60
+        --msgbox "\nInjection completed with ${INSTALL_ERRORS} error(s).\n\nCheck the log for details:\n  $TEMP_LOG" "${DIALOG_SIZE[@]}"
     log_error "Injection completed with $INSTALL_ERRORS error(s)."
     exit 1
 else
+    dialog_size 16 70
     dialog --backtitle "$BACKTITLE" \
         --title "Injection Complete" \
         --ok-label "OK" \
-        --msgbox "\nInjection completed successfully.\n\nImage is ready to flash:\n  $(basename "$IMAGE_FILE")" 10 60
+        --msgbox "\nInjection completed successfully.\n\nImage is ready to flash:\n  $(basename "$IMAGE_FILE")\n\nAlso installed:${EXTRAS_REPORT}\n" "${DIALOG_SIZE[@]}"
     log "Injection completed successfully."
 fi
 

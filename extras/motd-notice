@@ -1,0 +1,26 @@
+#!/bin/bash
+# armbian-install-amlogic-motd
+#
+# Login notice for the installation media of armbian-install-amlogic. It is shown while the
+# system runs from the media: the installer marks the installed system with INSTALLED=true in
+# /etc/armbian-image-release, and from then on this notice stays silent. To silence it on the
+# media, add armbian-install-amlogic to MOTD_DISABLE in /etc/default/armbian-motd.
+
+THIS_SCRIPT="armbian-install-amlogic"
+MOTD_DISABLE=""
+
+[[ -f /etc/default/armbian-motd ]] && . /etc/default/armbian-motd
+
+for f in ${MOTD_DISABLE}; do
+    [[ "${f}" == "${THIS_SCRIPT}" ]] && exit 0
+done
+
+grep -qs '^INSTALLED=true[[:space:]]*$' /etc/armbian-image-release && exit 0
+
+[[ -x /usr/bin/armbian-install-amlogic ]] || exit 0
+
+printf '\nAmlogic device: to install this system on the internal storage, use\n'
+printf '    \e[1msudo armbian-install-amlogic\e[0m\n'
+printf 'The installer of Armbian (armbian-install, nand-sata-install) is not made for these devices.\n\n'
+
+exit 0

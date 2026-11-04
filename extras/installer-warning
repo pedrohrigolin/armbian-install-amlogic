@@ -1,0 +1,123 @@
+#!/bin/bash
+# armbian-install-amlogic-wrapper
+#
+# Warning shown before the installer of Armbian (armbian-install, nand-sata-install) on an Amlogic device.
+# install-to-image.sh and install-to-system.sh install this file as /usr/local/bin/armbian-install
+# and /usr/local/bin/nand-sata-install, which come before /usr/bin and /usr/sbin in the PATH, so the
+# installer of Armbian is not touched and an update of its package does not undo this warning.
+#
+# It must never get in the way: with arguments or without a terminal the original runs at once,
+# exactly as it would without this file. Only a bare run in a terminal shows the warning, with a
+# dialog or, when the dialog is missing or fails, as a question in plain text. To skip it, run the
+# original by its full path (for example /usr/bin/armbian-install).
+
+NAME="${0##*/}"
+SELF=$(readlink -f "$0" 2>/dev/null)
+[ -n "$SELF" ] || SELF="$0"
+
+TITLE="Armbian installer on an Amlogic device"
+BACKTITLE="ARMBIAN-INSTALL-AMLOGIC — Warning for ${NAME}"
+PROJECT_COMMAND="sudo armbian-install-amlogic"
+
+# The original is the first executable with the same name that is not this file
+find_original() {
+
+    local dirs="$PATH:/usr/sbin:/usr/bin:/sbin:/bin"
+    local dir
+    local candidate
+    local IFS=:
+
+    for dir in $dirs; do
+
+        [ -n "$dir" ] || continue
+
+        candidate="$dir/$NAME"
+
+        [ -x "$candidate" ] || continue
+        [ "$(readlink -f "$candidate" 2>/dev/null)" = "$SELF" ] && continue
+
+        echo "$candidate"
+        return 0
+
+    done
+
+    return 1
+
+}
+
+show_exit_message() {
+
+    clear 2>/dev/null
+
+    echo "The installer of Armbian ($NAME) was not started."
+    echo
+    echo "To install on this device, run:"
+    echo
+    echo "    $PROJECT_COMMAND"
+    echo
+
+}
+
+# The question in plain text: anything but yes is a no
+ask_in_text() {
+
+    echo
+    echo "This installer was not made for Amlogic devices and may not work."
+    echo
+    echo "For these devices, use the installer of this project:"
+    echo
+    echo "    $PROJECT_COMMAND"
+    echo
+
+    read -r -p "Continue anyway? [y/N] " ANSWER </dev/tty
+
+    case "$ANSWER" in
+        [yY]|[yY][eE][sS]) exec "$ORIGINAL" ;;
+    esac
+
+    show_exit_message
+    exit 1
+
+}
+
+ORIGINAL=$(find_original)
+
+if [ -z "$ORIGINAL" ]; then
+    echo "$NAME: the installer of Armbian was not found on this system." >&2
+    echo "To install on this device, run: $PROJECT_COMMAND" >&2
+    exit 127
+fi
+
+# Anything but a bare run in a terminal goes straight to the original
+if [ $# -ne 0 ] || [ ! -t 0 ] || [ ! -t 1 ] || ! ( : >/dev/tty ) 2>/dev/null; then
+    exec "$ORIGINAL" "$@"
+fi
+
+# The size of the terminal comes from the tty itself, so it works with any TERM
+read -r ROWS COLS < <(stty size </dev/tty 2>/dev/null)
+
+# Without dialog, or in a terminal too small for it, the question is asked in plain text
+if ! command -v dialog &>/dev/null || [ "${ROWS:-0}" -lt 16 ] || [ "${COLS:-0}" -lt 70 ]; then
+    ask_in_text
+fi
+
+DIALOG_ERROR=$(dialog --backtitle "$BACKTITLE" \
+    --title "$TITLE" \
+    --yes-label "Continue" \
+    --no-label "Exit" \
+    --defaultno \
+    --yesno "\nThis installer was not made for Amlogic devices and may not work.\n\nFor these devices, use the installer of this project:\n\n    $PROJECT_COMMAND\n\nContinue only if you know what you are doing.\n" \
+    14 66 2>&1 >/dev/tty)
+
+DIALOG_RC=$?
+
+# Exit and ESC end without a message. A message means that the dialog itself failed (for example
+# an unknown TERM), and then the question is asked in plain text
+if [ "$DIALOG_RC" -eq 0 ]; then
+    exec "$ORIGINAL"
+elif [ -n "$DIALOG_ERROR" ]; then
+    ask_in_text
+fi
+
+show_exit_message
+exit 1
