@@ -24,7 +24,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_SCRIPT="${SCRIPT_DIR}/armbian-install-amlogic.sh"
 SRC_PROFILES_DIR="${SCRIPT_DIR}/armbian-install-amlogic/profiles"
 SRC_ASSETS_DIR="${SCRIPT_DIR}/armbian-install-amlogic/assets"
-SRC_EXTRAS_DIR="${SCRIPT_DIR}/armbian-install-amlogic/extras"
+SRC_EXTRAS_DIR="${SCRIPT_DIR}/extras"
 SRC_WARNING="${SRC_EXTRAS_DIR}/installer-warning"
 SRC_MOTD="${SRC_EXTRAS_DIR}/motd-notice"
 
@@ -299,7 +299,7 @@ profile_value() {
 
 }
 
-# Installs the warning for the installer of Armbian and the login notice (armbian-install-amlogic/extras).
+# Installs the warning for the installer of Armbian and the login notice (extras/ at the repository root).
 # ROOT is the base of the system that receives them: empty for the running system, or the mount point
 # of an image. A warning is installed only for the installers that exist in the target
 # (armbian-install and nand-sata-install), and a file with the same name that was not installed by
@@ -633,12 +633,46 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
     SUMMARY+="\n  • ${name} — ${fmt_label}"
 done
 
+# ------------------------------------------------------------------------------
+# EXTRAS
+# The warning for the installer of Armbian and the login notice are the only files put outside the
+# folders of this installer, so the user decides. Install is the default button and the recommended
+# answer. ESC cancels the whole run: nothing was changed yet.
+# ------------------------------------------------------------------------------
+dialog_size 20 72
+dialog --backtitle "$BACKTITLE" \
+    --title "Extras" \
+    --colors \
+    --yes-label "Install" \
+    --no-label "Skip" \
+    --yesno "\nInstall the extras? \Z2\ZbRecommended.\Zn\n\nThey warn before the installer of Armbian (armbian-install, nand-sata-install), which is not made for Amlogic devices, is run by mistake:\n\n  • a warning before it starts, with the command of this installer\n  • a login notice with the same command\n\nFiles: /usr/local/bin/armbian-install, /usr/local/bin/nand-sata-install (only if present) and /etc/update-motd.d/36-armbian-install-amlogic. The installer of Armbian is not changed.\n" \
+    "${DIALOG_SIZE[@]}"
+
+EXTRAS_ANSWER=$?
+
+if [ "$EXTRAS_ANSWER" -eq 0 ]; then
+    INSTALL_EXTRAS=1
+elif [ "$EXTRAS_ANSWER" -eq 1 ]; then
+    INSTALL_EXTRAS=0
+else
+    log "Installation cancelled by user at the extras question."
+    exit 0
+fi
+
+log "Install the extras (warning and login notice): $INSTALL_EXTRAS"
+
+if [ "$INSTALL_EXTRAS" -eq 1 ]; then
+    EXTRAS_SUMMARY="\n  ${DEST_WARNING_DIR}/armbian-install, nand-sata-install (warning)\n  ${DEST_MOTD} (login notice)"
+else
+    EXTRAS_SUMMARY="\n\nExtras: skipped (warning and login notice)."
+fi
+
 dialog_size 20 70
 dialog --backtitle "$BACKTITLE" \
     --title "Confirm Installation" \
     --yes-label "Install" \
     --no-label "Cancel" \
-    --yesno "\nThe following profiles will be installed into the running system:\n${SUMMARY}\n\nDestination:\n  ${DEST_BIN}\n  ${DEST_BASE}/\n  ${DEST_WARNING_DIR}/armbian-install, nand-sata-install (warning)\n  ${DEST_MOTD} (login notice)\n" \
+    --yesno "\nThe following profiles will be installed into the running system:\n${SUMMARY}\n\nDestination:\n  ${DEST_BIN}\n  ${DEST_BASE}/${EXTRAS_SUMMARY}\n" \
     "${DIALOG_SIZE[@]}"
 
 if [ $? -ne 0 ]; then
@@ -769,8 +803,13 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
 
 done
 
-log "Installing the warning for the installer of Armbian and the login notice..."
-install_extras ""
+if [ "$INSTALL_EXTRAS" -eq 1 ]; then
+    log "Installing the warning for the installer of Armbian and the login notice..."
+    install_extras ""
+else
+    log "Extras skipped by the user: the warning and the login notice were not installed."
+    EXTRAS_REPORT="\n  • skipped by your choice: the warning and the login notice"
+fi
 
 log "Setting permissions on $DEST_BASE..."
 chmod -R 755 "$DEST_BASE"
@@ -792,7 +831,7 @@ else
     dialog --backtitle "$BACKTITLE" \
         --title "Installation Complete" \
         --ok-label "OK" \
-        --msgbox "\nInstallation completed successfully.\n\nThe installer is now available at:\n  $DEST_BIN\n\nRun it as root:\n  sudo armbian-install-amlogic\n\nAlso installed:${EXTRAS_REPORT}\n" "${DIALOG_SIZE[@]}"
+        --msgbox "\nInstallation completed successfully.\n\nThe installer is now available at:\n  $DEST_BIN\n\nRun it as root:\n  sudo armbian-install-amlogic\n\nExtras:${EXTRAS_REPORT}\n" "${DIALOG_SIZE[@]}"
     log "Installation completed successfully."
 fi
 

@@ -85,7 +85,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SRC_SCRIPT="${SCRIPT_DIR}/armbian-install-amlogic.sh"
 SRC_PROFILES_DIR="${SCRIPT_DIR}/armbian-install-amlogic/profiles"
 SRC_ASSETS_DIR="${SCRIPT_DIR}/armbian-install-amlogic/assets"
-SRC_EXTRAS_DIR="${SCRIPT_DIR}/armbian-install-amlogic/extras"
+SRC_EXTRAS_DIR="${SCRIPT_DIR}/extras"
 SRC_WARNING="${SRC_EXTRAS_DIR}/installer-warning"
 SRC_MOTD="${SRC_EXTRAS_DIR}/motd-notice"
 
@@ -361,7 +361,7 @@ profile_value() {
 
 }
 
-# Installs the warning for the installer of Armbian and the login notice (armbian-install-amlogic/extras).
+# Installs the warning for the installer of Armbian and the login notice (extras/ at the repository root).
 # ROOT is the base of the system that receives them: empty for the running system, or the mount point
 # of an image. A warning is installed only for the installers that exist in the target
 # (armbian-install and nand-sata-install), and a file with the same name that was not installed by
@@ -804,12 +804,46 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
     SUMMARY+="\n  • ${name} — ${fmt_label}"
 done
 
+# ------------------------------------------------------------------------------
+# EXTRAS
+# The warning for the installer of Armbian and the login notice are the only files put outside the
+# folders of this installer, so the user decides. Install is the default button and the recommended
+# answer. ESC cancels the whole run: nothing was changed yet.
+# ------------------------------------------------------------------------------
+dialog_size 20 72
+dialog --backtitle "$BACKTITLE" \
+    --title "Extras" \
+    --colors \
+    --yes-label "Install" \
+    --no-label "Skip" \
+    --yesno "\nInstall the extras? \Z2\ZbRecommended.\Zn\n\nThey warn before the installer of Armbian (armbian-install, nand-sata-install), which is not made for Amlogic devices, is run by mistake:\n\n  • a warning before it starts, with the command of this installer\n  • a login notice with the same command\n\nFiles: /usr/local/bin/armbian-install, /usr/local/bin/nand-sata-install (only if present) and /etc/update-motd.d/36-armbian-install-amlogic. The installer of Armbian is not changed.\n" \
+    "${DIALOG_SIZE[@]}"
+
+EXTRAS_ANSWER=$?
+
+if [ "$EXTRAS_ANSWER" -eq 0 ]; then
+    INSTALL_EXTRAS=1
+elif [ "$EXTRAS_ANSWER" -eq 1 ]; then
+    INSTALL_EXTRAS=0
+else
+    log "Installation cancelled by user at the extras question."
+    exit 0
+fi
+
+log "Install the extras (warning and login notice): $INSTALL_EXTRAS"
+
+if [ "$INSTALL_EXTRAS" -eq 1 ]; then
+    EXTRAS_SUMMARY="Also: the warning for armbian-install and\nnand-sata-install (if present) and a login notice."
+else
+    EXTRAS_SUMMARY="Extras: skipped (warning and login notice)."
+fi
+
 dialog_size 22 70
 dialog --backtitle "$BACKTITLE" \
     --title "Confirm Injection" \
     --yes-label "Inject" \
     --no-label "Cancel" \
-    --yesno "\nThe following profiles will be injected into:\n  $(basename "$IMAGE_FILE")\n\nRootfs partition: ${ROOTFS_PART}\n\nProfiles:${SUMMARY}\n\nAlso: the warning for armbian-install and\nnand-sata-install (if present) and a login notice.\n" \
+    --yesno "\nThe following profiles will be injected into:\n  $(basename "$IMAGE_FILE")\n\nRootfs partition: ${ROOTFS_PART}\n\nProfiles:${SUMMARY}\n\n${EXTRAS_SUMMARY}\n" \
     "${DIALOG_SIZE[@]}"
 
 if [ $? -ne 0 ]; then
@@ -1022,8 +1056,13 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
 
 done
 
-log "Installing the warning for the installer of Armbian and the login notice..."
-install_extras "$MNT_ROOTFS"
+if [ "$INSTALL_EXTRAS" -eq 1 ]; then
+    log "Installing the warning for the installer of Armbian and the login notice..."
+    install_extras "$MNT_ROOTFS"
+else
+    log "Extras skipped by the user: the warning and the login notice were not installed."
+    EXTRAS_REPORT="\n  • skipped by your choice: the warning and the login notice"
+fi
 
 log "Setting permissions on $MNT_DEST_ASSETS and $MNT_DEST_PROFILES..."
 chmod -R 755 "$MNT_ROOTFS$DEST_BASE"
@@ -1086,7 +1125,7 @@ else
     dialog --backtitle "$BACKTITLE" \
         --title "Injection Complete" \
         --ok-label "OK" \
-        --msgbox "\nInjection completed successfully.\n\nImage is ready to flash:\n  $(basename "$IMAGE_FILE")\n\nAlso installed:${EXTRAS_REPORT}\n" "${DIALOG_SIZE[@]}"
+        --msgbox "\nInjection completed successfully.\n\nImage is ready to flash:\n  $(basename "$IMAGE_FILE")\n\nExtras:${EXTRAS_REPORT}\n" "${DIALOG_SIZE[@]}"
     log "Injection completed successfully."
 fi
 

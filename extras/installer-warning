@@ -64,7 +64,7 @@ ask_in_text() {
     echo
     echo "This installer was not made for Amlogic devices and may not work."
     echo
-    echo "For these devices, use the installer of this project:"
+    echo "For these devices, use armbian-install-amlogic:"
     echo
     echo "    $PROJECT_COMMAND"
     echo
@@ -106,7 +106,7 @@ DIALOG_ERROR=$(dialog --backtitle "$BACKTITLE" \
     --yes-label "Continue" \
     --no-label "Exit" \
     --defaultno \
-    --yesno "\nThis installer was not made for Amlogic devices and may not work.\n\nFor these devices, use the installer of this project:\n\n    $PROJECT_COMMAND\n\nContinue only if you know what you are doing.\n" \
+    --yesno "\nThis installer was not made for Amlogic devices and may not work.\n\nFor these devices, use armbian-install-amlogic:\n\n    $PROJECT_COMMAND\n\nContinue only if you know what you are doing.\n" \
     14 66 2>&1 >/dev/tty)
 
 DIALOG_RC=$?
