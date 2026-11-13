@@ -1,7 +1,7 @@
 #!/bin/bash
 
 # ==============================================================================
-# ARMBIAN INSTALLER FOR TV BOX AMLogic (UNOFFICIAL)
+# ARMBIAN INSTALLER FOR AMLogic DEVICES (UNOFFICIAL)
 # @uthor: Pedro Rigolin
 # ==============================================================================
 
@@ -65,7 +65,7 @@ GZ_CANDIDATES=(pigz gzip)    # preference order
 GZ=""
 
 # apt options for the dependency installs (mandatory packages and the
-# compression tools). Without a timeout, a box that has a link but no working internet
+# compression tools). Without a timeout, a device that has a link but no working internet
 # (router without uplink, captive Wi-Fi, firewall) can hang for minutes before apt
 # gives up. Timeout=30 abandons an unresponsive server after 30s (http and
 # https); Retries=1 allows a single retry before moving on. Conservative on
@@ -247,10 +247,44 @@ CHECK_DST_DIR="${CHECK_DIR}/dst"     # empty dummy destination for rsync --dry-r
 # ROOT also leaves out: the journal directory (named after the old machine ID), the logs of the
 #   installer (/var/lib/armbian-install-amlogic), the .deb files in the apt cache (what apt-get clean
 #   removes) and crash dumps. Only exact paths with a known purpose: nothing is guessed by file name.
+# Junk that other systems leave in the root of a volume they mounted (RSYNC_JUNK_ROOT): a pendrive that
+#   was plugged into the Android of the device, or into Windows, macOS or a Linux desktop, comes back
+#   with these folders, and they must not follow the system to the new disk. Same rule as above: exact
+#   names at the root of the partition, each one created by a system on its own (never a folder a user
+#   would make, like Music or DCIM), and none of them is created by Armbian. rsync compares names with
+#   case, and FAT keeps the case of the system that created the name.
+#   BOOT also leaves out the names that can show up in any folder (RSYNC_BOOT_JUNK_ANYWHERE): it is a
+#   FAT partition with nothing but the kernel files, so no real file has these names. In ROOT the same
+#   patterns could match real files, so ROOT does not use them.
 # No -v: the file list is not needed (rsync errors still name the file) and bloats the log
 #   (about 15 MiB for a desktop-sized rootfs). The real copies add --stats for a summary instead.
 # ------------------------------------------------------------------------------
-RSYNC_BOOT_OPTS=(-rtL --no-owner --no-group --no-perms)
+RSYNC_JUNK_ROOT=(
+    # Android
+    '/Android' '/LOST.DIR' '/.android_secure' '/.$Trash$'
+    # Windows
+    '/System Volume Information' '/$RECYCLE.BIN' '/RECYCLER' '/RECYCLED' '/FOUND.[0-9][0-9][0-9]'
+    # macOS
+    '/.Spotlight-V100' '/.fseventsd' '/.Trashes' '/.TemporaryItems' '/.DocumentRevisions-V100'
+    '/.VolumeIcon.icns' '/.apdisk'
+    # Linux desktops and fsck
+    '/.Trash' '/.Trash-*' '/FSCK[0-9][0-9][0-9][0-9].REC'
+)
+RSYNC_BOOT_JUNK_ANYWHERE=('._*' '.DS_Store' '.TemporaryItems' 'Thumbs.db' 'ehthumbs.db' 'desktop.ini')
+
+RSYNC_JUNK_OPTS=()
+RSYNC_BOOT_JUNK_OPTS=()
+
+for JUNK_NAME in "${RSYNC_JUNK_ROOT[@]}"; do
+    RSYNC_JUNK_OPTS+=("--exclude=$JUNK_NAME")
+done
+
+for JUNK_NAME in "${RSYNC_BOOT_JUNK_ANYWHERE[@]}"; do
+    RSYNC_BOOT_JUNK_OPTS+=("--exclude=$JUNK_NAME")
+done
+
+RSYNC_BOOT_OPTS=(-rtL --no-owner --no-group --no-perms "${RSYNC_JUNK_OPTS[@]}" "${RSYNC_BOOT_JUNK_OPTS[@]}")
+
 RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --delete
     --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found","/boot/*"}
     # logs: the journal directory is named after the old machine ID, and the logs of the installer
@@ -259,7 +293,9 @@ RSYNC_ROOT_OPTS=(-aAXH --numeric-ids --delete
     --exclude='/var/lib/armbian-install-amlogic'
     # leftovers of the session on the source
     --exclude='/var/cache/apt/archives/*.deb'
-    --exclude='/var/crash/*' --exclude='/var/lib/systemd/coredump/*')
+    --exclude='/var/crash/*' --exclude='/var/lib/systemd/coredump/*'
+    # junk of other systems at the root of the partition
+    "${RSYNC_JUNK_OPTS[@]}")
 
 # ==============================================================================
 # FUNCTIONS
@@ -714,7 +750,7 @@ cleanup_mounts() {
 # once the new copy is in place, the old copies beyond the limit are removed, and so is everything
 # else in the folder that is not a regular file with the exact name pattern. Nothing is removed when
 # the copy fails, so a failure never shortens the history. The number in the name grows by one at
-# each copy, because the clock of a box without an RTC is not reliable for ordering.
+# each copy, because the clock of a device without an RTC is not reliable for ordering.
 # Arguments: $1 - exit status of the installer.
 # Sets INSTALL_LOG_SAVED to the path of the copy; it stays empty when the copy could not be made.
 # Returns 1 when the copy could not be made.
@@ -859,14 +895,14 @@ on_exit() {
     tput cnorm
 
     # Ctrl+C or SIGTERM after the first destructive step: the steps below can take a while and the
-    # screen would show nothing, so the user may think the installer froze and turn the box off
+    # screen would show nothing, so the user may think the installer froze and turn the device off
     if { [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; } && [ "$INSTALL_STARTED" -eq 1 ]; then
 
         dialog_size 11 60
 
         dialog --backtitle "$BACKTITLE" \
             --title "Wait" \
-            --infobox "\nInterrupt received. Finishing the installation steps...\n\nUnmounting the disks and saving the log. This can take a while on slow disks.\n\nDo not turn the box off." \
+            --infobox "\nInterrupt received. Finishing the installation steps...\n\nUnmounting the disks and saving the log. This can take a while on slow disks.\n\nDo not turn the device off." \
             "${DIALOG_SIZE[@]}"
 
     fi
@@ -2362,7 +2398,7 @@ log_debug "Available Memory: $(free -h | awk '/^Mem:/ {print $7}')"
 log_debug "CPU Info: $(grep -m1 'model name' /proc/cpuinfo | cut -d':' -f2 | xargs)"
 log_debug "Architecture: $(uname -m)"
 
-# Hardware and image of the box, to know where a saved log came from
+# Hardware and image of the device, to know where a saved log came from
 DT_MODEL=$(cat /proc/device-tree/model 2>/dev/null | tr '\0' ' ')
 DT_COMPATIBLE=$(cat /proc/device-tree/compatible 2>/dev/null | tr '\0' ' ')
 log_debug "Device model: ${DT_MODEL:-(unavailable)}"
@@ -2400,7 +2436,7 @@ lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT >> "$TEMP_LOG" 2>/dev/null
 
 log_state "Session Variables" INSTALL_SESSION_ID GZ WORK_DIR MNT_SRC_BOOT MNT_SRC_ROOT MNT_TGT_BOOT MNT_TGT_ROOT
 
-BACKTITLE="ARMBIAN INSTALLER FOR TV BOX AMLogic - UNOFFICIAL - by Pedro Rigolin"
+BACKTITLE="ARMBIAN INSTALLER FOR AMLogic DEVICES - UNOFFICIAL - by Pedro Rigolin"
 
 # ------------------------------------------------------------------------------
 # DEFAULT CONFIGURATION
@@ -2569,7 +2605,7 @@ dialog_size 15 75 8
 # 3. Show Menu
 CHOICE_INDEX=$(dialog --clear \
     --backtitle "$BACKTITLE" \
-    --title "Select TV Box Model" \
+    --title "Select Device Model" \
     --ok-label "Select" \
     --cancel-label "Exit" \
     --menu "\nSelect the target device configuration:\n" \
@@ -2579,7 +2615,7 @@ CHOICE_INDEX=$(dialog --clear \
 
 EXIT_CODE=$?
 if [ $EXIT_CODE -ne 0 ]; then
-    log "Installation cancelled by user during box selection."
+    log "Installation cancelled by user during device selection."
     exit 0
 fi
 
@@ -2592,7 +2628,7 @@ if [ "$CHOICE_INDEX" -eq "$GENERIC_INDEX" ]; then
            --colors \
            --yes-label "Proceed Anyway" \
            --no-label "Exit" \
-           --yesno "\nYou selected the \Z1Generic Installation\Zn.\n\nThis mode will \Z1NOT\Zn write any board asset (U-Boot or its environment).\n\n\Z1RISK:\Zn On locked devices (common among TV boxes), the factory bootloader might fail to load Linux without these modifications, resulting in a black screen or boot loop.\n\nUse this only if:\n1. Your device has an unlocked/standard bootloader.\n2. You are sure you don't need special memory offsets.\n\nDo you want to proceed?" \
+           --yesno "\nYou selected the \Z1Generic Installation\Zn.\n\nThis mode will \Z1NOT\Zn write any board asset (U-Boot or its environment).\n\n\Z1RISK:\Zn On locked devices (common among consumer devices), the factory bootloader might fail to load Linux without these modifications, resulting in a black screen or boot loop.\n\nUse this only if:\n1. Your device has an unlocked/standard bootloader.\n2. You are sure you don't need special memory offsets.\n\nDo you want to proceed?" \
            "${DIALOG_SIZE[@]}"
     
     if [ $? -ne 0 ]; then
@@ -2888,7 +2924,7 @@ log_debug "Waiting 5 seconds for device to settle..."
 sleep 5
 
 # ASSET INJECTION
-# For locked bootloaders (common among TV boxes), the profile provides an asset: a binary
+# For locked bootloaders (common among consumer devices), the profile provides an asset: a binary
 # that is written as it is at a sector offset of the disk. Depending on the board it is
 # the whole U-Boot extracted from the Android firmware (offset 0), or only its environment
 # (the variables that tell U-Boot where to find the Linux kernel).
@@ -3283,7 +3319,6 @@ log "Starting RSYNC for ROOT partition..."
 ROOT_SRC_SIZE=$(df -h "$MNT_SRC_ROOT" 2>/dev/null | tail -1)
 log_debug "Source ROOT usage: $ROOT_SRC_SIZE"
 log_debug "Target ROOT free space: $(df -h "$MNT_TGT_ROOT" 2>/dev/null | tail -1)"
-log_debug "rsync exclude list: /dev/*, /proc/*, /sys/*, /tmp/*, /run/*, /mnt/*, /media/*, /lost+found, /boot/*, /var/log/journal/*, /var/lib/armbian-install-amlogic, /var/cache/apt/archives/*.deb, /var/crash/*, /var/lib/systemd/coredump/*"
 log_debug "Source ROOT /boot contents (hidden by the BOOT mount, not copied): $(ls -A "$MNT_SRC_ROOT/boot" 2>/dev/null | head -20)"
 log_debug "rsync command: rsync ${RSYNC_ROOT_OPTS[*]} --stats $MNT_SRC_ROOT/ $MNT_TGT_ROOT/"
 
@@ -3491,7 +3526,7 @@ else
             --backtitle "$BACKTITLE" \
             --title "Select Hardware Model (DTB)" \
             --no-tags \
-            --menu "\nChoose the DTB file that matches your TV Box:\n" \
+            --menu "\nChoose the DTB file that matches your device:\n" \
             "${DIALOG_SIZE[@]}" \
             "${DTB_OPTIONS[@]}" \
             2>&1 >/dev/tty)
@@ -3522,7 +3557,7 @@ else
     # Default kernel parameters for AMLogic devices:
     # - earlycon: Early console for boot debugging. No driver or address on purpose: the kernel
     #   takes the UART from stdout-path in the DTB, so it works on any SoC (naming the driver and
-    #   address starts the log earlier on some boxes, but is SoC specific)
+    #   address starts the log earlier on some devices, but is SoC specific)
     # - rootflags=data=writeback: Improves eMMC write performance
     # - fsck.fix/repair: Auto-fix filesystem errors on boot
     # - pd_ignore_unused/clk_ignore_unused: Prevents power domain issues
@@ -3568,7 +3603,7 @@ log "--------------------------------------------"
 # Options:
 #   - noatime: Don't update access times (reduces eMMC writes)
 #   - commit=120: Commit the journal every 2 minutes, the same as Armbian. It bounds what a power
-#     cut can lose: boxes are usually unplugged without a shutdown
+#     cut can lose: devices are usually unplugged without a shutdown
 #   - errors=remount-ro: Remount read-only on errors
 # ------------------------------------------------------------------------------
 log "Updating /etc/fstab with new UUIDs..."
@@ -3643,9 +3678,9 @@ fi
 
 # ------------------------------------------------------------------------------
 # MACHINE ID RESET
-# Boxes installed from the same pendrive would all inherit its machine ID, and a repeated ID
+# Devices installed from the same pendrive would all inherit its machine ID, and a repeated ID
 # means a repeated identity (for example, the DHCP client ID is derived from it). The MAC address
-# of a box whose firmware gives none is derived from it too (see MAC ADDRESS PINS).
+# of a device whose firmware gives none is derived from it too (see MAC ADDRESS PINS).
 # - /etc/machine-id is left as an empty file, the documented state for an image used on many
 #   machines: systemd generates a new ID on the next boot and saves it.
 # - /var/lib/dbus/machine-id is the D-Bus copy of the same ID. When /etc/machine-id is empty,
@@ -3690,7 +3725,7 @@ fi
 # ------------------------------------------------------------------------------
 # MAC ADDRESS PINS
 # The installation media is a system that already booted once, so it can carry a MAC address
-# that Armbian fixed on it. Copied as it is, every box installed from the same media would get
+# that Armbian fixed on it. Copied as it is, every device installed from the same media would get
 # the same address. Only what Armbian is known to write is undone, and only when it holds a
 # literal address (random, stable, permanent and preserve are policies, not addresses):
 #   - /etc/netplan/20-eth-fixed-mac.yaml (since June 2024, images that use networkd): removed
@@ -3699,7 +3734,7 @@ fi
 #     out again, as it was before Armbian wrote it ([Match] and [Neighbor] entries are not touched)
 #   - ethaddr= and eth1addr= in armbianEnv.txt: firstrun only rewrites the lines that already
 #     exist, with a random address
-# Nothing is generated. The box keeps the address of its firmware or, when the firmware gives
+# Nothing is generated. The device keeps the address of its firmware or, when the firmware gives
 # none, the one systemd derives from the machine ID (MACAddressPolicy=persistent in
 # 99-default.link), which is why the machine ID reset above also makes that address unique.
 # A failure is counted and warned about, and never stops the installation.
@@ -3791,7 +3826,7 @@ MAC_RESET_STATUS="none"
 
 log "MAC pins: $MAC_PINS_REMOVED removed, $MAC_PINS_FAILED failed."
 
-# Check only, nothing is changed. A box whose firmware gives no MAC address depends on the
+# Check only, nothing is changed. A device whose firmware gives no MAC address depends on the
 # MACAddressPolicy of the target: persistent (the default of systemd) makes udev derive the address
 # from the machine ID. Without it the kernel would draw a random address at every boot. A file in
 # /etc hides the one with the same name in /usr/lib, and 99-default.link is the generic one
@@ -3818,12 +3853,12 @@ for MAC_LINK_FILE in "$MNT_TGT_ROOT"/etc/systemd/network/*.link "$MNT_TGT_ROOT"/
 done
 
 if [ "$MAC_DEFAULT_POLICY" != "persistent" ]; then
-    log_warn "99-default.link of the target has no MACAddressPolicy=persistent: a box without a MAC address from the firmware may get a random one at every boot."
+    log_warn "99-default.link of the target has no MACAddressPolicy=persistent: a device without a MAC address from the firmware may get a random one at every boot."
 fi
 
 # ------------------------------------------------------------------------------
 # SSH HOST KEYS RESET
-# The host keys identify the machine to SSH clients, so boxes installed from the same pendrive
+# The host keys identify the machine to SSH clients, so devices installed from the same pendrive
 # must not share them. ssh-keygen -A creates only the keys that are MISSING, so the old ones
 # are moved out of the target first. They are put back if the generation fails, because a
 # target without host keys would not accept SSH connections at all.
@@ -3957,44 +3992,44 @@ PLAIN_NOTICE=""
 case "$SSH_RESET_STATUS" in
 
     regenerated)
-        DIALOG_NOTICE+="\n\ZbSSH host keys regenerated.\Zn SSH clients that knew an older install of this box will warn that the host key changed. On each client, run:\n  ssh-keygen -R <address>\n"
-        PLAIN_NOTICE+=$'SSH host keys regenerated. SSH clients that knew an older install of this box\nwill warn that the host key changed. On each client, run:\n  ssh-keygen -R <address>\n\n'
+        DIALOG_NOTICE+="\n\ZbSSH host keys regenerated.\Zn SSH clients that knew an older install of this device will warn that the host key changed. On each client, run:\n  ssh-keygen -R <address>\n"
+        PLAIN_NOTICE+=$'SSH host keys regenerated. SSH clients that knew an older install of this device\nwill warn that the host key changed. On each client, run:\n  ssh-keygen -R <address>\n\n'
         ;;
 
     kept)
-        DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the SSH host keys were NOT regenerated: every box installed from this media shares them. After the first boot, on the box, as root:\n  rm /etc/ssh/ssh_host_* && ssh-keygen -A && systemctl restart ssh\n"
-        PLAIN_NOTICE+=$'WARNING: the SSH host keys were NOT regenerated: every box installed from this\nmedia shares them. After the first boot, on the box, as root:\n  rm /etc/ssh/ssh_host_* && ssh-keygen -A && systemctl restart ssh\n\n'
+        DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the SSH host keys were NOT regenerated: every device installed from this media shares them. After the first boot, on the device, as root:\n  rm /etc/ssh/ssh_host_* && ssh-keygen -A && systemctl restart ssh\n"
+        PLAIN_NOTICE+=$'WARNING: the SSH host keys were NOT regenerated: every device installed from this\nmedia shares them. After the first boot, on the device, as root:\n  rm /etc/ssh/ssh_host_* && ssh-keygen -A && systemctl restart ssh\n\n'
         ;;
 
     failed)
-        DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the SSH host keys could not be set up and the box may have NONE: SSH will not start. After the first boot, on the box, as root:\n  ssh-keygen -A && systemctl restart ssh\n"
-        PLAIN_NOTICE+=$'WARNING: the SSH host keys could not be set up and the box may have NONE: SSH\nwill not start. After the first boot, on the box, as root:\n  ssh-keygen -A && systemctl restart ssh\n\n'
+        DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the SSH host keys could not be set up and the device may have NONE: SSH will not start. After the first boot, on the device, as root:\n  ssh-keygen -A && systemctl restart ssh\n"
+        PLAIN_NOTICE+=$'WARNING: the SSH host keys could not be set up and the device may have NONE: SSH\nwill not start. After the first boot, on the device, as root:\n  ssh-keygen -A && systemctl restart ssh\n\n'
         ;;
 
 esac
 
 if [ "$MACHINE_ID_RESET_STATUS" = "ok" ]; then
 
-    DIALOG_NOTICE+="\nThe machine ID is new (generated at the first boot): the DHCP lease, and so the IP address, may change. If the firmware of the box gives no MAC address, the MAC address changes too: systemd derives it from the machine ID.\n"
-    PLAIN_NOTICE+=$'The machine ID is new (generated at the first boot): the DHCP lease, and so the IP\naddress, may change. If the firmware of the box gives no MAC address, the MAC address changes\ntoo: systemd derives it from the machine ID.\n\n'
+    DIALOG_NOTICE+="\nThe machine ID is new (generated at the first boot): the DHCP lease, and so the IP address, may change. If the firmware of the device gives no MAC address, the MAC address changes too: systemd derives it from the machine ID.\n"
+    PLAIN_NOTICE+=$'The machine ID is new (generated at the first boot): the DHCP lease, and so the IP\naddress, may change. If the firmware of the device gives no MAC address, the MAC address changes\ntoo: systemd derives it from the machine ID.\n\n'
 
 else
 
-    DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the machine ID was NOT reset: the box keeps the ID of the source and, if its firmware gives no MAC address, the MAC address derived from it. After the first boot, on the box, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n"
-    PLAIN_NOTICE+=$'WARNING: the machine ID was NOT reset: the box keeps the ID of the source and, if its firmware\ngives no MAC address, the MAC address derived from it.\nAfter the first boot, on the box, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n\n'
+    DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn the machine ID was NOT reset: the device keeps the ID of the source and, if its firmware gives no MAC address, the MAC address derived from it. After the first boot, on the device, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n"
+    PLAIN_NOTICE+=$'WARNING: the machine ID was NOT reset: the device keeps the ID of the source and, if its firmware\ngives no MAC address, the MAC address derived from it.\nAfter the first boot, on the device, as root:\n  truncate -s 0 /etc/machine-id && rm -f /var/lib/dbus/machine-id\n  ln -s /etc/machine-id /var/lib/dbus/machine-id && reboot\n\n'
 
 fi
 
 case "$MAC_RESET_STATUS" in
 
     removed)
-        DIALOG_NOTICE+="\n\ZbMAC address:\Zn Armbian had fixed a MAC address on the installation media. It was removed: the box uses the address of its firmware or, if the firmware gives none, the one systemd derives from the new machine ID. A DHCP reservation made for the old address no longer applies.\n"
-        PLAIN_NOTICE+=$'MAC address: Armbian had fixed a MAC address on the installation media. It was removed:\nthe box uses the address of its firmware or, if the firmware gives none, the one systemd\nderives from the new machine ID. A DHCP reservation made for the old address no longer applies.\n\n'
+        DIALOG_NOTICE+="\n\ZbMAC address:\Zn Armbian had fixed a MAC address on the installation media. It was removed: the device uses the address of its firmware or, if the firmware gives none, the one systemd derives from the new machine ID. A DHCP reservation made for the old address no longer applies.\n"
+        PLAIN_NOTICE+=$'MAC address: Armbian had fixed a MAC address on the installation media. It was removed:\nthe device uses the address of its firmware or, if the firmware gives none, the one systemd\nderives from the new machine ID. A DHCP reservation made for the old address no longer applies.\n\n'
         ;;
 
     failed)
-        DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn a MAC address fixed by Armbian could not be removed: the box may share its MAC address with other boxes installed from this media. The log says which files. After the first boot, on the box, as root:\n  rm -f /etc/netplan/20-eth-fixed-mac.yaml\n  sed -i '/^cloned-mac-address=/d' /etc/NetworkManager/system-connections/*\n  sed -i '/^ethaddr=/d;/^eth1addr=/d' /boot/armbianEnv.txt\n"
-        PLAIN_NOTICE+=$'WARNING: a MAC address fixed by Armbian could not be removed: the box may share its MAC\naddress with other boxes installed from this media. The log says which files. After the first\nboot, on the box, as root:\n  rm -f /etc/netplan/20-eth-fixed-mac.yaml\n  sed -i \'/^cloned-mac-address=/d\' /etc/NetworkManager/system-connections/*\n  sed -i \'/^ethaddr=/d;/^eth1addr=/d\' /boot/armbianEnv.txt\n\n'
+        DIALOG_NOTICE+="\n\Z1\ZbWARNING:\Zn a MAC address fixed by Armbian could not be removed: the device may share its MAC address with other devices installed from this media. The log says which files. After the first boot, on the device, as root:\n  rm -f /etc/netplan/20-eth-fixed-mac.yaml\n  sed -i '/^cloned-mac-address=/d' /etc/NetworkManager/system-connections/*\n  sed -i '/^ethaddr=/d;/^eth1addr=/d' /boot/armbianEnv.txt\n"
+        PLAIN_NOTICE+=$'WARNING: a MAC address fixed by Armbian could not be removed: the device may share its MAC\naddress with other devices installed from this media. The log says which files. After the first\nboot, on the device, as root:\n  rm -f /etc/netplan/20-eth-fixed-mac.yaml\n  sed -i \'/^cloned-mac-address=/d\' /etc/NetworkManager/system-connections/*\n  sed -i \'/^ethaddr=/d;/^eth1addr=/d\' /boot/armbianEnv.txt\n\n'
         ;;
 
 esac
