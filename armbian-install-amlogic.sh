@@ -4065,7 +4065,7 @@ dialog --colors \
        --title "Installation Complete" \
        --yes-label "Power Off" \
        --no-label "Exit to Shell" \
-       --yesno "\n\Z2\ZbARMBIAN INSTALLATION COMPLETED SUCCESSFULLY!\Zn\n\nThe system has been installed to $TARGET_DISK.\nYou can now remove the USB Drive / SD Card.\n$DIALOG_NOTICE\nWould you like to power off the device now?" \
+       --yesno "\n\Z2\ZbARMBIAN INSTALLATION COMPLETED SUCCESSFULLY!\Zn\n\nThe system has been installed to $TARGET_DISK.\nYou can now safely remove the installation media.\n$DIALOG_NOTICE\nWould you like to power off the device now?" \
        "${DIALOG_SIZE[@]}"
 
 EXIT_CODE=$?
