@@ -27,6 +27,8 @@ SRC_ASSETS_DIR="${SCRIPT_DIR}/armbian-install-amlogic/assets"
 SRC_EXTRAS_DIR="${SCRIPT_DIR}/extras"
 SRC_WARNING="${SRC_EXTRAS_DIR}/installer-warning"
 SRC_MOTD="${SRC_EXTRAS_DIR}/motd-notice"
+SRC_DESKTOP="${SRC_EXTRAS_DIR}/armbian-install-amlogic.desktop"
+SRC_ICON="${SRC_EXTRAS_DIR}/armbian-install-amlogic.svg"
 
 # ------------------------------------------------------------------------------
 # DESTINATION PATHS
@@ -43,6 +45,11 @@ DEST_WARNING_DIR="/usr/local/bin"
 DEST_MOTD="/etc/update-motd.d/36-armbian-install-amlogic"
 WARNING_MARKER="armbian-install-amlogic-wrapper"
 MOTD_MARKER="armbian-install-amlogic-motd"
+
+# Desktop entry and icon go to the standard Freedesktop paths so the shortcut is picked up
+# automatically by any desktop environment (XFCE, GNOME, KDE, Cinnamon)
+DEST_DESKTOP="/usr/share/applications/armbian-install-amlogic.desktop"
+DEST_ICON="/usr/share/icons/hicolor/scalable/apps/armbian-install-amlogic.svg"
 
 # ------------------------------------------------------------------------------
 # LOGGING
@@ -299,7 +306,8 @@ profile_value() {
 
 }
 
-# Installs the warning for the installer of Armbian and the login notice (extras/ at the repository root).
+# Installs the extras (extras/ at the repository root): the warning for the installer of Armbian,
+# the login notice, and the desktop shortcut with its icon.
 # ROOT is the base of the system that receives them: empty for the running system, or the mount point
 # of an image. A warning is installed only for the installers that exist in the target
 # (armbian-install and nand-sata-install), and a file with the same name that was not installed by
@@ -375,6 +383,45 @@ install_extras() {
         ((INSTALL_ERRORS++))
 
     fi
+
+    # Desktop icon (.svg)
+    dest="${root}${DEST_ICON}"
+    mkdir -p "${root}${DEST_ICON%/*}" 2>>"$TEMP_LOG"
+
+    if cp "$SRC_ICON" "$dest" 2>>"$TEMP_LOG" && chmod 644 "$dest" 2>>"$TEMP_LOG"; then
+        log "Desktop icon installed: ${DEST_ICON}"
+        EXTRAS_REPORT+="\n  • desktop icon installed"
+    else
+        log_error "Failed to install the desktop icon ${DEST_ICON}"
+        ((INSTALL_ERRORS++))
+    fi
+
+    # Desktop entry (.desktop)
+    dest="${root}${DEST_DESKTOP}"
+    mkdir -p "${root}${DEST_DESKTOP%/*}" 2>>"$TEMP_LOG"
+
+    if cp "$SRC_DESKTOP" "$dest" 2>>"$TEMP_LOG" && chmod 644 "$dest" 2>>"$TEMP_LOG"; then
+        log "Desktop entry installed: ${DEST_DESKTOP}"
+        EXTRAS_REPORT+="\n  • desktop shortcut installed"
+    else
+        log_error "Failed to install the desktop entry ${DEST_DESKTOP}"
+        ((INSTALL_ERRORS++))
+    fi
+
+    # Update desktop/icon caches only when installing into the running system
+    if [ -z "$root" ]; then
+        if command -v gtk-update-icon-cache &>/dev/null && [ -f "/usr/share/icons/hicolor/index.theme" ]; then
+            gtk-update-icon-cache -f -t /usr/share/icons/hicolor >>"$TEMP_LOG" 2>&1 \
+                && log "Icon cache updated." \
+                || log_warn "gtk-update-icon-cache failed (non-fatal)."
+        fi
+
+        if command -v update-desktop-database &>/dev/null; then
+            update-desktop-database /usr/share/applications >>"$TEMP_LOG" 2>&1 \
+                && log "Desktop database updated." \
+                || log_warn "update-desktop-database failed (non-fatal)."
+        fi
+    fi    
 
     if [ -z "$EXTRAS_REPORT" ]; then
         EXTRAS_REPORT="\n  • nothing: the target has none of the installers or update-motd.d"
@@ -463,13 +510,13 @@ if [ ! -d "$SRC_ASSETS_DIR" ]; then
     exit 1
 fi
 
-if [ ! -f "$SRC_WARNING" ] || [ ! -f "$SRC_MOTD" ]; then
+if [ ! -f "$SRC_WARNING" ] || [ ! -f "$SRC_MOTD" ] || [ ! -f "$SRC_DESKTOP" ] || [ ! -f "$SRC_ICON" ]; then
     dialog_size 10 60
     dialog --backtitle "$BACKTITLE" \
         --title "Error" \
         --ok-label "OK" \
         --msgbox "\nExtras not found in:\n  $SRC_EXTRAS_DIR\n\nEnsure the repository structure is intact." "${DIALOG_SIZE[@]}"
-    log_error "Extras not found: $SRC_WARNING / $SRC_MOTD"
+    log_error "Extras not found: $SRC_WARNING / $SRC_MOTD / $SRC_DESKTOP / $SRC_ICON"
     exit 1
 fi
 
@@ -635,17 +682,17 @@ done
 
 # ------------------------------------------------------------------------------
 # EXTRAS
-# The warning for the installer of Armbian and the login notice are the only files put outside the
+# The extras (warning, login notice, desktop shortcut and icon) are the only files put outside the
 # folders of this installer, so the user decides. Install is the default button and the recommended
 # answer. ESC cancels the whole run: nothing was changed yet.
 # ------------------------------------------------------------------------------
-dialog_size 20 72
+dialog_size 22 72
 dialog --backtitle "$BACKTITLE" \
     --title "Extras" \
     --colors \
     --yes-label "Install" \
     --no-label "Skip" \
-    --yesno "\nInstall the extras? \Z2\ZbRecommended.\Zn\n\nThey warn before the installer of Armbian (armbian-install, nand-sata-install), which is not made for Amlogic devices, is run by mistake:\n\n  • a warning before it starts, with the command of this installer\n  • a login notice with the same command\n\nFiles: /usr/local/bin/armbian-install, /usr/local/bin/nand-sata-install (only if present) and /etc/update-motd.d/36-armbian-install-amlogic. The installer of Armbian is not changed.\n" \
+    --yesno "\nInstall the extras? \Z2\ZbRecommended.\Zn\n\nIncludes:\n\n  • a warning before armbian-install / nand-sata-install starts\n  • a login notice (MOTD) with the command of this installer\n  • a desktop menu shortcut and icon (Install System)\n\nFiles: /usr/local/bin/armbian-install, /usr/local/bin/nand-sata-install (if present), /etc/update-motd.d/36-armbian-install-amlogic, ${DEST_DESKTOP} and ${DEST_ICON}.\n" \
     "${DIALOG_SIZE[@]}"
 
 EXTRAS_ANSWER=$?
@@ -659,12 +706,12 @@ else
     exit 0
 fi
 
-log "Install the extras (warning and login notice): $INSTALL_EXTRAS"
+log "Install the extras (warning, login notice and desktop shortcut): $INSTALL_EXTRAS"
 
 if [ "$INSTALL_EXTRAS" -eq 1 ]; then
-    EXTRAS_SUMMARY="\n  ${DEST_WARNING_DIR}/armbian-install, nand-sata-install (warning)\n  ${DEST_MOTD} (login notice)"
+    EXTRAS_SUMMARY="\n  ${DEST_WARNING_DIR}/armbian-install, nand-sata-install (warning)\n  ${DEST_MOTD} (login notice)\n  ${DEST_DESKTOP} (desktop shortcut)\n  ${DEST_ICON} (icon)"
 else
-    EXTRAS_SUMMARY="\n\nExtras: skipped (warning and login notice)."
+    EXTRAS_SUMMARY="\n\nExtras: skipped (warning, login notice and desktop shortcut)."
 fi
 
 dialog_size 20 70
@@ -804,11 +851,11 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
 done
 
 if [ "$INSTALL_EXTRAS" -eq 1 ]; then
-    log "Installing the warning for the installer of Armbian and the login notice..."
+    log "Installing extras (warning, login notice, desktop shortcut and icon)..."
     install_extras ""
 else
-    log "Extras skipped by the user: the warning and the login notice were not installed."
-    EXTRAS_REPORT="\n  • skipped by your choice: the warning and the login notice"
+    log "Extras skipped by the user: warning, login notice and desktop shortcut were not installed."
+    EXTRAS_REPORT="\n  • skipped by your choice: warning, login notice and desktop shortcut"
 fi
 
 log "Setting permissions on $DEST_BASE..."

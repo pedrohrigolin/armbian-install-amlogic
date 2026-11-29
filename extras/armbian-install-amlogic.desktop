@@ -1,0 +1,17 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Install System
+Name[pt_BR]=Instalar Sistema
+GenericName=System Installer
+GenericName[pt_BR]=Instalador do Sistema
+Comment=Install Armbian to internal or external storage
+Comment[pt_BR]=Instala o Armbian no armazenamento interno ou externo
+Exec=bash -c "sudo /usr/bin/armbian-install-amlogic; echo; read -r -p 'Press Enter to close this window... '"
+Icon=/usr/share/icons/hicolor/scalable/apps/armbian-install-amlogic.svg
+Terminal=true
+Categories=System;
+Keywords=install;armbian;amlogic;emmc;flash;system;
+Keywords[pt_BR]=instalar;armbian;amlogic;emmc;gravar;sistema;
+StartupNotify=true
+TryExec=/usr/bin/armbian-install-amlogic
