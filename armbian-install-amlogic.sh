@@ -2859,7 +2859,7 @@ dialog --colors \
        --title "\Z1\Zb!!! CRITICAL WARNING !!!\Zn" \
        --yes-label "Continue" \
        --no-label "Exit" \
-       --yesno "\nTarget Device: \Z1\Zb$TARGET_DISK\Zn\n\nThis operation will \Z1\ZbERASE ALL DATA\Zn on the selected storage.\nThe partition table will be overwritten.\n\nThis action is \Z1\ZbIRREVERSIBLE\Zn.\n\nWipe: \Zb$WIPE_PLAN\Zn\n\nAre you absolutely sure you want to proceed?" \
+       --yesno "\nTarget Device: \Z1\Zb$TARGET_DISK\Zn\n\nThis operation will \Z1\ZbERASE ALL DATA\Zn on the selected storage.\nThe partition table will be overwritten.\n\nThis action is \Z1\ZbIRREVERSIBLE\Zn.\n\nProfile: \Zb$SELECTED_PROFILE_NAME\Zn\nWipe: \Zb$WIPE_PLAN\Zn\n\nAre you absolutely sure you want to proceed?" \
        "${DIALOG_SIZE[@]}"
 
 EXIT_CODE=$?
