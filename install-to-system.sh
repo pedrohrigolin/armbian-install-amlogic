@@ -306,6 +306,96 @@ profile_value() {
 
 }
 
+# Verifies a board asset file (.img or .img.gz) against an optional expected SHA-256 of the
+# decompressed stream. Sets ASSET_VERIFY_REASON and returns 1 on failure; returns 0 on success.
+# Arguments: $1 - asset file path; $2 - expected SHA-256 (empty if not set in the profile);
+#            $3 - profile name (for log messages).
+ASSET_VERIFY_REASON=""
+
+verify_asset_file() {
+
+    local file="$1"
+    local expected_sha="$2"
+    local board_name="$3"
+    local sha_out=""
+    local actual_sha=""
+
+    ASSET_VERIFY_REASON=""
+
+    if [ ! -f "$file" ]; then
+        log_error "Profile '$board_name': asset file not found: $file"
+        ASSET_VERIFY_REASON="asset file not found ($file)"
+        return 1
+    fi
+
+    if [ ! -s "$file" ]; then
+        log_error "Profile '$board_name': asset file is empty: $file"
+        ASSET_VERIFY_REASON="asset file is empty ($file)"
+        return 1
+    fi
+
+    if [ -z "$expected_sha" ]; then
+
+        log_warn "Profile '$board_name': ASSET_SHA256 is not set, skipping SHA-256 check ($file)."
+
+        if [[ "$file" == *.gz ]]; then
+
+            if ! "$GZ" -t "$file" 2>>"$TEMP_LOG"; then
+                log_error "Profile '$board_name': compressed asset failed gzip integrity check: $file"
+                ASSET_VERIFY_REASON="compressed asset failed the gzip integrity check ($file)"
+                return 1
+            fi
+
+            log_debug "Profile '$board_name': gzip integrity OK ($file)"
+
+        fi
+
+        return 0
+
+    fi
+
+    expected_sha="${expected_sha,,}"
+
+    if ! [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+        log_error "Profile '$board_name': invalid ASSET_SHA256 '$2' (must be 64 hex chars)."
+        ASSET_VERIFY_REASON="ASSET_SHA256 in the profile is not a 64-character hex SHA-256 ('$2')"
+        return 1
+    fi
+
+    if [[ "$file" == *.gz ]]; then
+
+        if ! sha_out=$(set -o pipefail; "$GZ" -dc "$file" 2>>"$TEMP_LOG" | sha256sum 2>>"$TEMP_LOG"); then
+            log_error "Profile '$board_name': failed to decompress or hash compressed asset: $file"
+            ASSET_VERIFY_REASON="compressed asset failed decompression or SHA-256 calculation ($file)"
+            return 1
+        fi
+
+    else
+
+        if ! sha_out=$(sha256sum "$file" 2>>"$TEMP_LOG"); then
+            log_error "Profile '$board_name': failed to compute SHA-256 of asset: $file"
+            ASSET_VERIFY_REASON="could not read asset for SHA-256 calculation ($file)"
+            return 1
+        fi
+
+    fi
+
+    actual_sha="${sha_out%% *}"
+    actual_sha="${actual_sha,,}"
+
+    log_debug "Profile '$board_name' ($file): expected SHA-256 $expected_sha | actual $actual_sha"
+
+    if [ "$actual_sha" != "$expected_sha" ]; then
+        log_error "Profile '$board_name': SHA-256 mismatch on $file (expected $expected_sha, got $actual_sha)."
+        ASSET_VERIFY_REASON="SHA-256 mismatch on $(basename "$file") (expected ${expected_sha:0:12}..., got ${actual_sha:0:12}...)"
+        return 1
+    fi
+
+    log "Profile '$board_name': asset SHA-256 verified ($file)."
+    return 0
+
+}
+
 # Installs the extras (extras/ at the repository root): the warning for the installer of Armbian,
 # the login notice, and the desktop shortcut with its icon.
 # ROOT is the base of the system that receives them: empty for the running system, or the mount point
@@ -473,6 +563,11 @@ else
     exit 1
 fi
 
+if ! command -v sha256sum &>/dev/null; then
+    echo "CRITICAL ERROR: sha256sum was not found."
+    exit 1
+fi
+
 log "Compression tool: $GZ"
 
 # ------------------------------------------------------------------------------
@@ -523,13 +618,14 @@ fi
 # ------------------------------------------------------------------------------
 # PROFILE DISCOVERY
 # Iterates over all .conf files in the profiles directory.
-# Extracts BOARD_NAME for display and ASSET_FILE for asset resolution.
+# Extracts BOARD_NAME for display, ASSET_FILE for asset resolution, and optional ASSET_SHA256.
 # ------------------------------------------------------------------------------
 log "Scanning profiles directory: $SRC_PROFILES_DIR"
 
 PROFILE_FILES=()
 PROFILE_NAMES=()
 PROFILE_ASSETS=()
+PROFILE_SHA256=()
 
 while IFS= read -r conf_file; do
 
@@ -537,6 +633,7 @@ while IFS= read -r conf_file; do
 
     board_name=$(profile_value BOARD_NAME "$conf_file")
     asset_file=$(profile_value ASSET_FILE "$conf_file")
+    asset_sha256=$(profile_value ASSET_SHA256 "$conf_file")
 
     if [ -z "$board_name" ]; then
         board_name=$(basename "$conf_file" .conf)
@@ -548,11 +645,12 @@ while IFS= read -r conf_file; do
         asset_basename=$(basename "$asset_file")
     fi
 
-    log_debug "Profile: $conf_file | BOARD_NAME=$board_name | asset=$asset_basename"
+    log_debug "Profile: $conf_file | BOARD_NAME=$board_name | asset=$asset_basename | sha256=${asset_sha256:-(not set)}"
 
     PROFILE_FILES+=("$conf_file")
     PROFILE_NAMES+=("$board_name")
     PROFILE_ASSETS+=("$asset_basename")
+    PROFILE_SHA256+=("$asset_sha256")
 
 done < <(ls "$SRC_PROFILES_DIR"/*.conf 2>/dev/null | sort)
 
@@ -728,6 +826,77 @@ if [ $? -ne 0 ]; then
 fi
 
 # ------------------------------------------------------------------------------
+# SOURCE ASSET VERIFICATION
+# Checks every selected board asset (existence, format of ASSET_SHA256, gzip
+# stream and decompressed SHA-256) before anything is written to the system.
+# ------------------------------------------------------------------------------
+if [ ${#BOARD_IDX_ARRAY[@]} -gt 0 ]; then
+
+    log_header "Source Asset Verification"
+
+    dialog_size 5 55
+    dialog --backtitle "$BACKTITLE" \
+        --title "Verifying" \
+        --infobox "\nVerifying selected board assets..." "${DIALOG_SIZE[@]}"
+
+    VERIFY_ERRORS=""
+
+    for idx in "${BOARD_IDX_ARRAY[@]}"; do
+
+        fmt="${BOARD_FORMAT[$idx]}"
+        [ "$fmt" = "none" ] && continue
+
+        board_name="${PROFILE_NAMES[$idx]}"
+        asset_basename="${PROFILE_ASSETS[$idx]}"
+        expected_sha="${PROFILE_SHA256[$idx]}"
+        src_img="${SRC_ASSETS_DIR}/${asset_basename}"
+        src_gz="${SRC_ASSETS_DIR}/${asset_basename}.gz"
+        src_chosen=""
+
+        if [ "$fmt" = "gz" ]; then
+
+            if [ -f "$src_gz" ]; then
+                src_chosen="$src_gz"
+            elif [ -f "$src_img" ]; then
+                src_chosen="$src_img"
+            fi
+
+        elif [ "$fmt" = "img" ]; then
+
+            if [ -f "$src_img" ]; then
+                src_chosen="$src_img"
+            elif [ -f "$src_gz" ]; then
+                src_chosen="$src_gz"
+            fi
+
+        fi
+
+        if [ -z "$src_chosen" ]; then
+            log_error "Profile '$board_name': asset not found (tried $src_gz and $src_img)."
+            VERIFY_ERRORS+="\n  • ${board_name}: asset not found (${asset_basename} / ${asset_basename}.gz)"
+            continue
+        fi
+
+        if ! verify_asset_file "$src_chosen" "$expected_sha" "$board_name"; then
+            VERIFY_ERRORS+="\n  • ${board_name}: ${ASSET_VERIFY_REASON}"
+        fi
+
+    done
+
+    if [ -n "$VERIFY_ERRORS" ]; then
+        dialog_size 16 72
+        dialog --backtitle "$BACKTITLE" \
+            --title "Error" \
+            --ok-label "OK" \
+            --msgbox "\nAsset verification failed:\n${VERIFY_ERRORS}\n\nNothing was modified.\nCheck the log for details:\n  $TEMP_LOG" \
+            "${DIALOG_SIZE[@]}"
+        log_error "Aborted before installation due to source asset verification failure."
+        exit 1
+    fi
+
+fi
+
+# ------------------------------------------------------------------------------
 # INSTALLATION
 # ------------------------------------------------------------------------------
 log_header "Installation"
@@ -766,16 +935,19 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
     conf_file="${PROFILE_FILES[$idx]}"
     conf_basename=$(basename "$conf_file")
     asset_basename="${PROFILE_ASSETS[$idx]}"
+    expected_sha="${PROFILE_SHA256[$idx]}"
     fmt="${BOARD_FORMAT[$idx]}"
     board_name="${PROFILE_NAMES[$idx]}"
+    dest_conf="${DEST_PROFILES_DIR}/${conf_basename}"
+    dest_asset=""
 
     dialog_size 5 55
     dialog --backtitle "$BACKTITLE" \
         --title "Installing" \
         --infobox "\nInstalling profile: ${board_name}..." "${DIALOG_SIZE[@]}"
 
-    log "Copying profile: $conf_file -> $DEST_PROFILES_DIR/$conf_basename"
-    cp "$conf_file" "$DEST_PROFILES_DIR/$conf_basename"
+    log "Copying profile: $conf_file -> $dest_conf"
+    cp "$conf_file" "$dest_conf"
 
     if [ $? -ne 0 ]; then
         log_error "Failed to copy profile: $conf_file"
@@ -790,11 +962,14 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
 
     if [ "$fmt" = "gz" ]; then
 
+        dest_asset="${DEST_ASSETS_DIR}/${asset_basename}.gz"
+
         if [ -f "$src_gz" ]; then
-            log "Copying asset (gz): $src_gz -> $DEST_ASSETS_DIR/"
-            cp "$src_gz" "$DEST_ASSETS_DIR/"
+            log "Copying asset (gz): $src_gz -> $dest_asset"
+            cp "$src_gz" "$dest_asset"
             if [ $? -ne 0 ]; then
                 log_error "Failed to copy asset: $src_gz"
+                rm -f "$dest_asset" "$dest_conf"
                 ((INSTALL_ERRORS++))
                 continue
             fi
@@ -804,25 +979,30 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
             dialog --backtitle "$BACKTITLE" \
                 --title "Installing" \
                 --infobox "\nCompressing asset for ${board_name}...\nThis may take a moment." "${DIALOG_SIZE[@]}"
-            "$GZ" -9 -c "$src_img" > "$DEST_ASSETS_DIR/${asset_basename}.gz"
+            "$GZ" -9 -c "$src_img" > "$dest_asset"
             if [ $? -ne 0 ]; then
                 log_error "Failed to compress asset: $src_img"
+                rm -f "$dest_asset" "$dest_conf"
                 ((INSTALL_ERRORS++))
                 continue
             fi
         else
             log_error "Asset not found (tried .gz and .img): $asset_basename"
+            rm -f "$dest_conf"
             ((INSTALL_ERRORS++))
             continue
         fi
 
     elif [ "$fmt" = "img" ]; then
 
+        dest_asset="${DEST_ASSETS_DIR}/${asset_basename}"
+
         if [ -f "$src_img" ]; then
-            log "Copying asset (img): $src_img -> $DEST_ASSETS_DIR/"
-            cp "$src_img" "$DEST_ASSETS_DIR/"
+            log "Copying asset (img): $src_img -> $dest_asset"
+            cp "$src_img" "$dest_asset"
             if [ $? -ne 0 ]; then
                 log_error "Failed to copy asset: $src_img"
+                rm -f "$dest_asset" "$dest_conf"
                 ((INSTALL_ERRORS++))
                 continue
             fi
@@ -832,18 +1012,32 @@ for idx in "${BOARD_IDX_ARRAY[@]}"; do
             dialog --backtitle "$BACKTITLE" \
                 --title "Installing" \
                 --infobox "\nDecompressing asset for ${board_name}...\nThis may take a moment." "${DIALOG_SIZE[@]}"
-            "$GZ" -dc "$src_gz" > "$DEST_ASSETS_DIR/${asset_basename}"
+            "$GZ" -dc "$src_gz" > "$dest_asset"
             if [ $? -ne 0 ]; then
                 log_error "Failed to decompress asset: $src_gz"
+                rm -f "$dest_asset" "$dest_conf"
                 ((INSTALL_ERRORS++))
                 continue
             fi
         else
             log_error "Asset not found (tried .img and .gz): $asset_basename"
+            rm -f "$dest_conf"
             ((INSTALL_ERRORS++))
             continue
         fi
 
+    fi
+
+    dialog_size 5 55
+    dialog --backtitle "$BACKTITLE" \
+        --title "Installing" \
+        --infobox "\nVerifying installed asset for ${board_name}..." "${DIALOG_SIZE[@]}"
+
+    if ! verify_asset_file "$dest_asset" "$expected_sha" "$board_name"; then
+        log_error "Installed asset verification failed for '${board_name}': removing $dest_asset and $dest_conf"
+        rm -f "$dest_asset" "$dest_conf"
+        ((INSTALL_ERRORS++))
+        continue
     fi
 
     log "Profile '${board_name}' installed successfully."

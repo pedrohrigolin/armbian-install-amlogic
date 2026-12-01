@@ -166,7 +166,7 @@ echo "Using $GZ for ASSET_FILE decompression."
 # ssh-keygen (optional, the installer looks for them before using them) and the commands of the
 # packages that are always installed (coreutils, grep, sed, findutils, ...).
 # ------------------------------------------------------------------------------
-REQUIRED_COMMANDS=(awk blkid blockdev clear cmp dialog dmesg fdisk findmnt flock lsblk mkfs.ext4 mkfs.vfat mount partprobe pv rsync swapoff tput udevadm umount wipefs)
+REQUIRED_COMMANDS=(awk blkid blockdev clear cmp dialog dmesg fdisk findmnt flock lsblk mkfs.ext4 mkfs.vfat mount partprobe pv rsync sha256sum swapoff tput udevadm umount wipefs)
 
 MISSING_COMMANDS=()
 
@@ -1359,7 +1359,7 @@ select_target_disk() {   # sets TARGET_DISK; returns 1 if cancelled or nothing t
 
 # ------------------------------------------------------------------------------
 # PRE-FLIGHT LAYOUT VALIDATION
-# Rejects an invalid partition layout BEFORE anything destructive happens.
+# Rejects an invalid partition layout or a damaged board asset BEFORE anything destructive happens.
 # fdisk exits 0 even when it rejects a value and re-prompts (an out-of-range first
 # sector makes it consume the following lines of the heredoc), so the values must
 # be validated here instead of being discovered after the wipe.
@@ -1367,6 +1367,7 @@ select_target_disk() {   # sets TARGET_DISK; returns 1 if cancelled or nothing t
 #   - OFFSET_START (LINUX_START_SECTOR) must be an integer >= 2048
 #   - ASSET_OFFSET must be an integer (profiles with an asset)
 #   - the asset must end before the first partition starts
+#   - when ASSET_SHA256 is set, it must be 64 hex chars and match the decompressed asset
 # Returns 0 if valid, 1 otherwise (after showing the reason).
 # ------------------------------------------------------------------------------
 layout_check_fail() {
@@ -1378,21 +1379,35 @@ layout_check_fail() {
     dialog --backtitle "$BACKTITLE" \
            --title "Error" \
            --ok-label "OK" \
-           --msgbox "\nInvalid partition layout:\n$1\n\nNothing was modified.\nCheck the device profile (.conf) and the log at $TEMP_LOG." \
+           --msgbox "\nPre-flight validation failed:\n$1\n\nNothing was modified.\nCheck the device profile (.conf) and the log at $TEMP_LOG." \
            "${DIALOG_SIZE[@]}"
 
 }
 
-# Validates partition offsets, BOOT size, and the optional asset bounds
+# Validates partition offsets, BOOT size, and the optional asset bounds and SHA-256
 # before the target disk can be wiped.
 # Returns 0 for a safe layout, or 1 after displaying the validation errors.
 validate_layout() {
 
     local errors=""
-    local asset_bytes
+    local asset_bytes=""
     local asset_gzip_failed=0
+    local expected_sha=""
+    local sha_out=""
+    local actual_sha=""
 
     log_header "PRE-FLIGHT LAYOUT VALIDATION"
+
+    if [ "$ASSET_INJECTION" = "true" ]; then
+
+        dialog_size 5 55
+
+        dialog --backtitle "$BACKTITLE" \
+               --title "Wait" \
+               --infobox "\nChecking the partition layout and board asset..." \
+               "${DIALOG_SIZE[@]}"
+
+    fi
 
     if ! [[ "$BOOT_SIZE_MB" =~ ^[1-9][0-9]*$ ]]; then
         errors+="\n• BOOT_SIZE_MB must be a positive integer (got '$BOOT_SIZE_MB')."
@@ -1438,6 +1453,61 @@ validate_layout() {
                 # A failed gzip check was already reported above, and it is why the size is unknown
                 if [ "$asset_gzip_failed" -eq 0 ]; then
                     errors+="\n• Could not read the size of the asset ($ASSET_FILE)."
+                fi
+
+            fi
+
+        fi
+
+        if [ -z "$ASSET_SHA256" ]; then
+
+            log_warn "ASSET_SHA256 is not set in the profile: skipping SHA-256 check."
+
+        else
+
+            expected_sha="${ASSET_SHA256,,}"
+
+            if ! [[ "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+
+                errors+="\n• ASSET_SHA256 in the profile must be a 64-character hex SHA-256 (got '$ASSET_SHA256')."
+
+            elif [ "$asset_gzip_failed" -eq 0 ] && [[ "$asset_bytes" =~ ^[0-9]+$ ]] && [ "$asset_bytes" -gt 0 ]; then
+
+                log "Verifying SHA-256 of the decompressed board asset..."
+
+                if [[ "$ASSET_FILE" == *.gz ]]; then
+
+                    if sha_out=$(set -o pipefail; "$GZ" -dc "$ASSET_FILE" 2>>"$TEMP_LOG" | sha256sum 2>>"$TEMP_LOG"); then
+                        actual_sha="${sha_out%% *}"
+                    else
+                        log_error "Failed to compute SHA-256 of compressed asset: $ASSET_FILE"
+                        errors+="\n• Could not compute the SHA-256 of the compressed asset ($ASSET_FILE)."
+                    fi
+
+                else
+
+                    if sha_out=$(sha256sum "$ASSET_FILE" 2>>"$TEMP_LOG"); then
+                        actual_sha="${sha_out%% *}"
+                    else
+                        log_error "Failed to compute SHA-256 of asset: $ASSET_FILE"
+                        errors+="\n• Could not compute the SHA-256 of the asset ($ASSET_FILE)."
+                    fi
+
+                fi
+
+                if [ -n "$actual_sha" ]; then
+
+                    actual_sha="${actual_sha,,}"
+                    log_debug "Asset SHA-256 expected: $expected_sha"
+                    log_debug "Asset SHA-256 actual:   $actual_sha"
+
+                    if [ "$actual_sha" != "$expected_sha" ]; then
+                        log_error "Asset SHA-256 mismatch: expected $expected_sha, got $actual_sha"
+                        errors+="\n• ASSET_FILE failed the SHA-256 integrity check (expected ${expected_sha:0:12}..., got ${actual_sha:0:12}...)."
+                    else
+                        log "Asset SHA-256 verified: $actual_sha"
+                    fi
+
                 fi
 
             fi
@@ -2453,8 +2523,9 @@ PROFILES_DIR="${BASE_CONFIG_DIR}/profiles"
 # device profile (ASSET_FILE) restores it, a generic installation leaves it cleared.
 OFFSET_START="278528"
 
-# Asset injection flag (enabled by device profiles)
+# Asset injection flag and optional checksum (enabled/set by device profiles)
 ASSET_INJECTION="false"
+ASSET_SHA256=""
 
 SELECTED_PROFILE_NAME="Generic / No Profile"
 
@@ -2549,6 +2620,7 @@ fdisk -l "$TARGET_DISK" >> "$TEMP_LOG" 2>&1
 #   - LINUX_START_SECTOR: Custom partition offset for locked bootloaders
 #   - ASSET_FILE: Binary written as it is at ASSET_OFFSET (U-Boot, its environment, or other board data)
 #   - ASSET_OFFSET: Sector offset where the asset is written
+#   - ASSET_SHA256: Optional SHA-256 of the decompressed asset (64 hex chars)
 # ------------------------------------------------------------------------------
 BOARD_OPTIONS=()
 
@@ -2651,13 +2723,20 @@ else
     cat "$SELECTED_CONF" >> "$TEMP_LOG" 2>&1
     log_debug "--- End profile content ---"
 
+    # Clear profile variables before sourcing so nothing leaks from the environment
+    BOARD_NAME=""
+    LINUX_START_SECTOR=""
+    ASSET_FILE=""
+    ASSET_OFFSET=""
+    ASSET_SHA256=""
+
     # Load profile configuration into current shell environment
     # shellcheck source=/dev/null
     source "$SELECTED_CONF"
     log_debug "Profile sourced successfully"
     
     # Log all variables that might have been set by the profile
-    log_state "Post-Profile Variables" BOARD_NAME LINUX_START_SECTOR ASSET_FILE ASSET_OFFSET
+    log_state "Post-Profile Variables" BOARD_NAME LINUX_START_SECTOR ASSET_FILE ASSET_OFFSET ASSET_SHA256
     
     # Override default partition offset if profile specifies a custom one
     if [ -n "$LINUX_START_SECTOR" ]; then 
