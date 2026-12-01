@@ -1329,7 +1329,7 @@ select_target_disk() {   # sets TARGET_DISK; returns 1 if cancelled or nothing t
 
         dialog --backtitle "$BACKTITLE" --title "No disk available" \
                --no-collapse --cr-wrap \
-               --msgbox "No eligible disk was found.\n\nSkipped:\n$skipped" \
+               --msgbox "\nNo eligible disk was found.\n\nSkipped:\n$skipped" \
                "${DIALOG_SIZE[@]}"
 
         return 1
@@ -3057,9 +3057,13 @@ if [ "$ASSET_INJECTION" == "true" ]; then
         log_error "Asset injection failed! Exit code: $DD_EXIT_CODE"
         log_debug "Checking if target disk is still accessible: $(ls -la "$TARGET_DISK" 2>&1)"
 
-        dialog_size 8 50
+        dialog_size 7 50
 
-        dialog --msgbox "Error writing the board asset.\nCheck log." "${DIALOG_SIZE[@]}"
+        dialog --backtitle "$BACKTITLE" \
+            --title "Error" \
+            --ok-label "OK" \
+            --msgbox "\nError writing the board asset.\nCheck log." \
+            "${DIALOG_SIZE[@]}"
 
         exit 1
 
@@ -3503,7 +3507,11 @@ if [ -z "$NEW_UUID_ROOT" ] || [ -z "$NEW_UUID_BOOT" ]; then
     
     dialog_size 7 60
 
-    dialog --msgbox "Critical Error: Could not read new UUIDs." "${DIALOG_SIZE[@]}"
+    dialog --backtitle "$BACKTITLE" \
+        --title "Error" \
+        --ok-label "OK" \
+        --msgbox "\nCritical Error: Could not read new UUIDs." \
+        "${DIALOG_SIZE[@]}"
 
     exit 1
 
@@ -3586,7 +3594,11 @@ else
 
         dialog_size 10 50
 
-        dialog --msgbox "No .dtb files found in $DTB_SEARCH_DIR.\nCannot configure bootloader automatically." "${DIALOG_SIZE[@]}"
+        dialog --backtitle "$BACKTITLE" \
+            --title "Error" \
+            --ok-label "OK" \
+            --msgbox "\nNo .dtb files found in $DTB_SEARCH_DIR.\nCannot configure bootloader automatically." \
+            "${DIALOG_SIZE[@]}"
 
         SELECTED_DTB_REL=""
 
