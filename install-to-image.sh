@@ -558,7 +558,22 @@ install_extras() {
     else
         log_error "Failed to install the desktop entry ${DEST_DESKTOP}"
         ((INSTALL_ERRORS++))
-    fi    
+    fi
+
+    # Update desktop/icon caches only when installing into the running system
+    if [ -z "$root" ]; then
+        if command -v gtk-update-icon-cache &>/dev/null && [ -f "/usr/share/icons/hicolor/index.theme" ]; then
+            gtk-update-icon-cache -f -t /usr/share/icons/hicolor >>"$TEMP_LOG" 2>&1 \
+                && log "Icon cache updated." \
+                || log_warn "gtk-update-icon-cache failed (non-fatal)."
+        fi
+
+        if command -v update-desktop-database &>/dev/null; then
+            update-desktop-database /usr/share/applications >>"$TEMP_LOG" 2>&1 \
+                && log "Desktop database updated." \
+                || log_warn "update-desktop-database failed (non-fatal)."
+        fi
+    fi
 
     if [ -z "$EXTRAS_REPORT" ]; then
         EXTRAS_REPORT="\n  • nothing: the target has none of the installers or update-motd.d"

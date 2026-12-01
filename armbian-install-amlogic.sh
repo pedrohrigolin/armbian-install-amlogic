@@ -730,11 +730,26 @@ POWEROFF_REQUESTED=0
 # ------------------------------------------------------------------------------
 cleanup_mounts() {
 
+    local mnt
+    local still_mounted=""
+
     if [ -z "$WORK_DIR" ]; then return; fi
 
     umount "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
 
     umount -l "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT" 2>/dev/null
+
+    # rm --one-file-system does not protect the source ROOT: it is the partition of the running
+    # system mounted a second time, with the same device number as /mnt, so rm would go into it.
+    # Nothing is removed while any of the mount points is still mounted
+    for mnt in "$MNT_CHECK_ROOT" "$MNT_CHECK_BOOT" "$MNT_TGT_ROOT" "$MNT_TGT_BOOT" "$MNT_SRC_ROOT" "$MNT_SRC_BOOT"; do
+        findmnt --mountpoint "$mnt" &>/dev/null && still_mounted+=" $mnt"
+    done
+
+    if [ -n "$still_mounted" ]; then
+        log_error "Still mounted after the cleanup:$still_mounted. $WORK_DIR was not removed."
+        return
+    fi
 
     if [ -d "$WORK_DIR" ]; then
         rmdir "$WORK_DIR" 2>/dev/null || rm -rf --one-file-system "$WORK_DIR" 2>/dev/null

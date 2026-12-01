@@ -511,7 +511,7 @@ install_extras() {
                 && log "Desktop database updated." \
                 || log_warn "update-desktop-database failed (non-fatal)."
         fi
-    fi    
+    fi
 
     if [ -z "$EXTRAS_REPORT" ]; then
         EXTRAS_REPORT="\n  • nothing: the target has none of the installers or update-motd.d"
@@ -520,9 +520,31 @@ install_extras() {
 }
 
 # ------------------------------------------------------------------------------
-# TRAP HANDLER
+# EXIT HANDLING
+# Same pattern as install-to-image.sh: the exit status is kept (130, 143 and 129 for the signals)
+# and the signals are ignored while the screen is restored. This script mounts nothing, so there
+# is nothing else to clean up.
 # ------------------------------------------------------------------------------
-trap 'tput cnorm; clear; echo "Installer finished or interrupted."; exit' INT TERM EXIT
+on_exit() {
+
+    local rc=$?
+
+    # The signals are ignored until the end: a second Ctrl+C would cut the restore of the screen
+    trap '' INT TERM HUP
+    trap - EXIT
+
+    tput cnorm
+    clear
+    echo "Installer finished or interrupted."
+
+    exit "$rc"
+
+}
+
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # ------------------------------------------------------------------------------
 # DEPENDENCY CHECK
