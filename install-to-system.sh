@@ -919,6 +919,70 @@ if [ ${#BOARD_IDX_ARRAY[@]} -gt 0 ]; then
 fi
 
 # ------------------------------------------------------------------------------
+# FREE SPACE CHECK
+# A .img asset takes about 132 MiB, and devices with small storage (or multiple
+# selected profiles) may lack free space. The space needed is summed before
+# anything is written so the system is never left half installed.
+# The blocks reserved for root count as free, because this script runs as root.
+# ------------------------------------------------------------------------------
+log "Checking free space on /etc..."
+
+# Margin for the profiles, the extras and the metadata of the filesystem, plus the main script
+NEEDED_BYTES=$(( 1048576 + $(stat -c %s "$SRC_SCRIPT") ))
+SIZE_UNKNOWN=""
+
+for idx in "${BOARD_IDX_ARRAY[@]}"; do
+
+    [ "${BOARD_FORMAT[$idx]}" = "none" ] && continue
+
+    asset_basename="${PROFILE_ASSETS[$idx]}"
+    src_img="${SRC_ASSETS_DIR}/${asset_basename}"
+    src_gz="${SRC_ASSETS_DIR}/${asset_basename}.gz"
+    asset_bytes=0
+
+    if [ "${BOARD_FORMAT[$idx]}" = "gz" ] && [ -f "$src_gz" ]; then
+
+        asset_bytes=$(stat -c %s "$src_gz")
+
+    elif [ -f "$src_img" ]; then
+
+        # Copied as it is or compressed: the compressed file is never larger than this
+        asset_bytes=$(stat -c %s "$src_img")
+
+    elif [ -f "$src_gz" ]; then
+
+        # Only the .gz exists and the .img was asked for: the size once decompressed
+        asset_bytes=$("$GZ" -l "$src_gz" 2>/dev/null | awk 'NR==2 {print $2}')
+
+        if ! [[ "$asset_bytes" =~ ^[0-9]+$ ]]; then
+            asset_bytes=0
+            SIZE_UNKNOWN+=" ${asset_basename}"
+        fi
+
+    fi
+
+    NEEDED_BYTES=$(( NEEDED_BYTES + asset_bytes ))
+
+done
+
+read -r FS_BLOCK_SIZE FS_FREE_BLOCKS < <(stat -f -c '%S %f' /etc)
+FREE_BYTES=$(( FS_BLOCK_SIZE * FS_FREE_BLOCKS ))
+
+log "Space needed: $NEEDED_BYTES bytes | free in the rootfs: $FREE_BYTES bytes"
+
+[ -n "$SIZE_UNKNOWN" ] && log_warn "Could not read the decompressed size of:${SIZE_UNKNOWN}. The check does not count it."
+
+if [ "$NEEDED_BYTES" -gt "$FREE_BYTES" ]; then
+    dialog_size 13 60
+    dialog --backtitle "$BACKTITLE" \
+        --title "Error" \
+        --ok-label "OK" \
+        --msgbox "\nNot enough free space on the system.\n\n  Needed:    $(( (NEEDED_BYTES + 1048575) / 1048576 )) MiB\n  Available: $(( FREE_BYTES / 1048576 )) MiB\n\nNothing was modified.\nThe compressed format (.img.gz) takes less space." "${DIALOG_SIZE[@]}"
+    log_error "Not enough free space on the system: needed $NEEDED_BYTES bytes, free $FREE_BYTES bytes."
+    exit 1
+fi
+
+# ------------------------------------------------------------------------------
 # INSTALLATION
 # ------------------------------------------------------------------------------
 log_header "Installation"
