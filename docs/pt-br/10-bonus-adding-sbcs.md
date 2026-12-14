@@ -1,5 +1,7 @@
 # 10 (Bônus) — Adicionando SBCs Amlogic em Imagens de Partição Dupla (Guia Teórico)
 
+> **Language / Idioma:** [English](../en/10-bonus-adding-sbcs.md) | **[🟢 Português]**
+
 [← Anterior: 09 — Auditoria, Validação e Diagnóstico](09-verification-and-testing.md) | [Índice da Wiki](README.md)
 
 ---

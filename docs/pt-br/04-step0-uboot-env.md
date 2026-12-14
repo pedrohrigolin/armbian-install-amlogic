@@ -1,5 +1,7 @@
 # 04 — Passo 0: Padronizar as Variáveis do U-Boot (`aml_autoscript`)
 
+> **Language / Idioma:** [English](../en/04-step0-uboot-env.md) | **[🟢 Português]**
+
 [← Anterior: 03 — Preparação, Backups e Recuperação](03-preparation-and-backups.md) | [Índice da Wiki](README.md) | [Próximo: 05 — Método 1 (`Envs Only`) →](05-method-1-envs-only.md)
 
 ---

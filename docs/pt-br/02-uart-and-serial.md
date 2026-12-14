@@ -1,5 +1,7 @@
 # 02 — Conexão UART / Console Serial
 
+> **Language / Idioma:** [English](../en/02-uart-and-serial.md) | **[🟢 Português]**
+
 [← Anterior: 01 — Boot e Layout](01-boot-and-layout.md) | [Índice da Wiki](README.md) | [Próximo: 03 — Preparação, Backups e Recuperação →](03-preparation-and-backups.md)
 
 ---

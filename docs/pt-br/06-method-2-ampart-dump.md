@@ -1,5 +1,7 @@
 # 06 — Método 2: Dump até `data` com Limpeza de Chaves (`ampart`)
 
+> **Language / Idioma:** [English](../en/06-method-2-ampart-dump.md) | **[🟢 Português]**
+
 [← Anterior: 05 — Método 1 (`Envs Only`)](05-method-1-envs-only.md) | [Índice da Wiki](README.md) | [Próximo: 07 — Método 3 (`reserved` Zerada) →](07-method-3-zeroed-reserved.md)
 
 ---

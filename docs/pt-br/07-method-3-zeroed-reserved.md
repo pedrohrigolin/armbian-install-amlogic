@@ -1,5 +1,7 @@
 # 07 — Método 3: Dump até `data` com `reserved` Zerada
 
+> **Language / Idioma:** [English](../en/07-method-3-zeroed-reserved.md) | **[🟢 Português]**
+
 [← Anterior: 06 — Método 2 (Dump com `ampart`)](06-method-2-ampart-dump.md) | [Índice da Wiki](README.md) | [Próximo: 08 — Criação do Perfil (`.conf`) →](08-profile-configuration.md)
 
 ---

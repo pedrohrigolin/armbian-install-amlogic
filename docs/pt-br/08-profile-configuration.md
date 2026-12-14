@@ -1,5 +1,7 @@
 # 08 — Criação do Perfil (`.conf`) e Empacotamento do Asset
 
+> **Language / Idioma:** [English](../en/08-profile-configuration.md) | **[🟢 Português]**
+
 [← Anterior: 07 — Método 3 (`reserved` Zerada)](07-method-3-zeroed-reserved.md) | [Índice da Wiki](README.md) | [Próximo: 09 — Auditoria, Validação e Diagnóstico →](09-verification-and-testing.md)
 
 ---

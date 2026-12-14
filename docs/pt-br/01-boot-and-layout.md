@@ -1,5 +1,7 @@
 # 01 — Arquitetura de Boot, Layout da eMMC e Contrato do Asset
 
+> **Language / Idioma:** [English](../en/01-boot-and-layout.md) | **[🟢 Português]**
+
 [← Índice da Wiki](README.md) | [Próximo: 02 — Conexão UART / Console Serial →](02-uart-and-serial.md)
 
 ---

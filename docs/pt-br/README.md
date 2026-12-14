@@ -1,4 +1,6 @@
-# Documentação Técnica — Extração e Engenharia de Assets (PT-BR)
+# Documentação Técnica — Extração e Engenharia de Assets
+
+> **Language / Idioma:** [English](../en/README.md) | **[🟢 Português]**
 
 Bem-vindo à documentação técnica de extração, limpeza e validação de **assets** do `armbian-install-amlogic`.
 

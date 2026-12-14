@@ -1,5 +1,7 @@
 # 03 — Preparação, Backups e Opções de Recuperação
 
+> **Language / Idioma:** [English](../en/03-preparation-and-backups.md) | **[🟢 Português]**
+
 [← Anterior: 02 — UART / Console Serial](02-uart-and-serial.md) | [Índice da Wiki](README.md) | [Próximo: 04 — Passo 0 (`aml_autoscript`) →](04-step0-uboot-env.md)
 
 ---

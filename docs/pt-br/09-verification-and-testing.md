@@ -1,5 +1,7 @@
 # 09 — Auditoria com `tools/`, Validação em Hardware e Diagnóstico
 
+> **Language / Idioma:** [English](../en/09-verification-and-testing.md) | **[🟢 Português]**
+
 [← Anterior: 08 — Criação do Perfil (`.conf`)](08-profile-configuration.md) | [Índice da Wiki](README.md) | [Próximo: 10 (Bônus) — Adicionando SBCs →](10-bonus-adding-sbcs.md)
 
 ---

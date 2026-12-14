@@ -1,5 +1,7 @@
 # 05 — Método 1: Somente Variáveis do U-Boot (`Envs Only`)
 
+> **Language / Idioma:** [English](../en/05-method-1-envs-only.md) | **[🟢 Português]**
+
 [← Anterior: 04 — Passo 0 (`aml_autoscript`)](04-step0-uboot-env.md) | [Índice da Wiki](README.md) | [Próximo: 06 — Método 2 (Dump com `ampart`) →](06-method-2-ampart-dump.md)
 
 ---
