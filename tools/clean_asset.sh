@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-or-later
 # Removes device-unique data from an asset file (never from a block device).
 #
 #   clean_asset.sh keys <asset.img> <reserved_MiB>

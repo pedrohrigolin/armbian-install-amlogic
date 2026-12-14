@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Scans a zeroed disk or image and lists every 512-byte sector range that is non-zero.
 
 Read-only. Intended for Method 1 (Envs Only): after zeroing the eMMC user area and

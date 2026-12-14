@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-or-later
 """Read-only audit of a board asset (.img or .img.gz).
 
 Checks sector 0 hygiene, partition signatures, donor UnifyKey slots (AMLSECURITY),
