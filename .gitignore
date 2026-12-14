@@ -1,4 +1,4 @@
-# Arquivo usado apenas para estudo
+# Reference scripts kept locally for study only
 armbian-install-ophub.sh
 armbian-install.sh
 armbian-install-2.sh
@@ -7,6 +7,14 @@ aml-install-to-emmc.sh
 aml-multiboot-setup.sh
 aml-part.sh
 
-# Assets: Ignora arquivos .img descompactados, mas mantém .img.gz (compactados)
+# Assets and local bench dumps/backups (keep only compressed .img.gz in assets/)
 /armbian-install-amlogic/assets/*.img
 !/armbian-install-amlogic/assets/*.img.gz
+*.img
+*.bin
+*.log
+backup_*.img.gz
+
+# Python bytecode cache (tools/)
+__pycache__/
+*.py[cod]
