@@ -1,3 +1,9 @@
+<!--
+  Before submitting, please read the Contribution Guide:
+  - English: CONTRIBUTING.en.md
+  - Português: CONTRIBUTING.md (você pode descrever o PR em inglês ou português)
+-->
+
 ## Summary
 
 <!-- Explain Why this change is needed and What was changed. -->
