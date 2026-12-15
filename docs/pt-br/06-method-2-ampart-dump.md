@@ -65,6 +65,9 @@ ID| name        |  offset (hex)| human  |   size (hex)| human | masks
 
 *(Se na sua placa o `ampart` reportar `reserved`, `env` ou `data` em offsets diferentes de `36`, `116` e `132`, substitua todos os comandos abaixo pelos números reais da sua tabela.)*
 
+> [!NOTE]
+> **O DTB dentro de `reserved` não é o DTB do Linux mainline:** as cópias de DTB atualizadas pelo `ampart` dentro de `reserved` (`40 MiB`) são árvores proprietárias de fábrica (*vendor*), mantidas no asset do Método 2 **unicamente** para que o U-Boot `2015.01` monte sua tabela interna (`partitions`) e localize a partição `env`. Na hora de iniciar o Armbian, o `boot.scr` ignora completamente esse DTB da `reserved` e carrega para a RAM o arquivo `.dtb` mainline da partição FAT32 `BOOT` (`fdtfile=` em `/boot/armbianEnv.txt`) — nunca tente extrair o DTB de `reserved` para usar no `armbianEnv.txt`. Veja o comparativo completo no [Capítulo 01 §3](01-boot-and-layout.md#dtb-de-fábrica-na-reserved-asset--u-boot-vs-dtb-do-linux-mainline-bootdtb).
+
 ### Passo 3 — Aplicar a tabela na eMMC
 
 Remova `--dry-run` para gravar a nova tabela e liste o estado final para confirmar:

@@ -23,7 +23,10 @@ Empirical hardware tests on the **HTV H8 (`SC2 / S905X4`, U-Boot `2019.01`)** de
 | Valid | Zeroed | **Fails** (uses `MPT` copy) |
 | **Zeroed** | **Zeroed** | **Boots normally** (falls back to MBR and sees FAT32) |
 
-Zeroing the full `64 MiB` of the `reserved` partition inside the asset file eliminates EPT, all DTB copies, and every donor `AMLSECURITY` key container in one stroke, keeping only the **FIP in the `user` area (`0–4 MiB`)** and the **clean `env` (`116–124 MiB`)**.
+Zeroing the full `64 MiB` of the `reserved` partition inside the asset file eliminates EPT, all factory DTB copies, and every donor `AMLSECURITY` key container in one stroke, keeping only the **FIP in the `user` area (`0–4 MiB`)** and the **clean `env` (`116–124 MiB`)**.
+
+> [!NOTE]
+> **Zeroing the `reserved` DTBs does not affect the Linux/Armbian DTB:** the DTBs erased here are strictly the proprietary factory U-Boot/Android trees (`40 MiB`), which are incompatible with mainline kernels. The actual DTB used by Armbian's Linux kernel is the mainline `.dtb` file located on the FAT32 `BOOT` partition (`/boot/dtb/`, selected via `fdtfile=` in `/boot/armbianEnv.txt`), which `boot.scr` loads straight into RAM on every boot — details in [Chapter 01 §3](01-boot-and-layout.md#factory-dtb-in-reserved-asset--u-boot-vs-mainline-linux-dtb-bootdtb).
 
 ### Practical difference between Method 3 and Method 1 on HTV H8
 
@@ -136,7 +139,7 @@ RESERVED_SIZE_MIB=64    # size of reserved, in MiB (ampart)
 ENV_MIB=116             # start of env, in MiB (ampart)
 ENV_SIZE_MIB=8          # size of env, in MiB (ampart)
 
-# 1. Zero the entire reserved partition: removes EPT, DTBs, and donor keys
+# 1. Zero the entire reserved partition: removes EPT, factory DTBs, and donor keys
 tools/clean_asset.sh reserved "$IMG" "$RESERVED_MIB" "$RESERVED_SIZE_MIB"
 
 # 2. Zero everything after active block 0 of the env partition

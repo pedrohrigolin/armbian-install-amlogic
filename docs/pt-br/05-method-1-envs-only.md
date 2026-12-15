@@ -11,8 +11,11 @@
 O **Método 1** produz um asset enxuto de **`8 MiB`** contendo exclusivamente a região do ambiente (`env`) do U-Boot.
 
 - **Como funciona**: após zerar toda a área `user` da eMMC (`/dev/mmcblkX`), o SoC passa a iniciar pelo bootloader de fábrica preservado nas partições físicas de hardware `boot0`/`boot1` (`eMMC boot @ 1`). Ao aplicar o `aml_autoscript`, o `saveenv` grava apenas o bloco do `env` sobre um disco inteiramente preenchido com zeros — permitindo mapear com `tools/find_nonzero.py` exatamente em qual setor deixou de ser zero e em qual setor voltou a ser zero, sem adivinhar endereços nem procurar nomes de variáveis no escuro.
-- **Requisitos da placa**: o U-Boot presente em `boot0`/`boot1` precisa (1) subir normalmente sem FIP nem DTB na área `user` e (2) gravar e reler o `env` em um endereço fixo de fallback quando não há tabela de partições Amlogic.
+- **Requisitos da placa**: o U-Boot presente em `boot0`/`boot1` precisa (1) subir normalmente sem FIP nem DTB de fábrica na área `user` e (2) gravar e reler o `env` em um endereço fixo de fallback quando não há tabela de partições Amlogic.
 - **Dispositivos validados até o momento**: **HTV H8 (`SC2 / S905X4`, perfil `htv_h8_envs_only.conf`)**. Placas com U-Boot `2015.01` (como ATV A5, BTV B9 e BTV E10) falham na persistência sem tabela de partições e devem usar o [Método 2](06-method-2-ampart-dump.md).
+
+> [!NOTE]
+> **Não confunda o DTB de fábrica da `user`/`reserved` com o DTB do Linux mainline:** quando dizemos acima que a área `user` fica sem DTB, trata-se apenas do DTB proprietário da Amlogic que ficava gravado em `reserved` (`40 MiB`) para uso do U-Boot/Android original. O DTB utilizado pelo kernel Linux do Armbian é um arquivo `.dtb` independente guardado na partição FAT32 `BOOT` (`/boot/dtb/`, configurado via `fdtfile=` em `armbianEnv.txt`) e continua sendo carregado normalmente na RAM pelo `boot.scr` — veja o comparativo completo no [Capítulo 01 §3](01-boot-and-layout.md#dtb-de-fábrica-na-reserved-asset--u-boot-vs-dtb-do-linux-mainline-bootdtb).
 
 ---
 

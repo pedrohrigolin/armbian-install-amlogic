@@ -11,8 +11,11 @@
 **Method 1** produces a compact **`8 MiB`** asset containing exclusively the U-Boot environment (`env`) region.
 
 - **How it works**: after zeroing the entire eMMC `user` area (`/dev/mmcblkX`), the SoC falls back to booting from the factory bootloader preserved in the hardware partitions `boot0`/`boot1` (`eMMC boot @ 1`). When you apply `aml_autoscript`, `saveenv` writes only the `env` block onto an otherwise all-zero disk — letting `tools/find_nonzero.py` map the exact sector where non-zero data begins and ends without guessing addresses or hunting for variable names in the dark.
-- **Board requirements**: the U-Boot residing in `boot0`/`boot1` must (1) boot normally with no FIP or DTB in the `user` area, and (2) write and re-read `env` at a fixed fallback address when no Amlogic partition table is present.
+- **Board requirements**: the U-Boot residing in `boot0`/`boot1` must (1) boot normally with no FIP or factory DTB in the `user` area, and (2) write and re-read `env` at a fixed fallback address when no Amlogic partition table is present.
 - **Validated devices so far**: **HTV H8 (`SC2 / S905X4`, profile `htv_h8_envs_only.conf`)**. Boards with U-Boot `2015.01` (such as ATV A5, BTV B9, and BTV E10) fail to persist variables without a partition table and must use [Method 2](06-method-2-ampart-dump.md).
+
+> [!NOTE]
+> **Do not confuse the factory DTB in `user`/`reserved` with the mainline Linux DTB:** saying above that the `user` area holds no DTB refers strictly to Amlogic's proprietary vendor DTB formerly stored inside `reserved` (`40 MiB`) for stock U-Boot/Android. The DTB used by Armbian's Linux kernel is an independent `.dtb` file stored on the FAT32 `BOOT` partition (`/boot/dtb/`, configured via `fdtfile=` in `armbianEnv.txt`) and continues to be loaded into RAM normally by `boot.scr` — see the full comparison in [Chapter 01 §3](01-boot-and-layout.md#factory-dtb-in-reserved-asset--u-boot-vs-mainline-linux-dtb-bootdtb).
 
 ---
 

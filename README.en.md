@@ -84,7 +84,7 @@ flowchart LR
 - **Multiboot**: persistent U-Boot environment configuration (written by `aml_autoscript`) instructing the board to search for and execute `s905_autoscript` / `emmc_autoscript` on USB, SD, or eMMC instead of booting Android. Once enabled, stock Android no longer boots.
 - **Locked bootloader**: factory-flashed boot firmware customized by the manufacturer that relies on fixed offsets, proprietary Amlogic partition tables, or specific environment variables to locate the operating system.
 - **Donor device**: the physical board from which an asset was originally extracted on the bench (all published assets are sanitized to strip donor-unique keys, serial numbers, and MAC addresses).
-- **DTB (*Device Tree Blob*)**: `.dtb` file referenced in `/boot/armbianEnv.txt` (`fdtfile=...`) describing the board's hardware peripherals (SoC, Ethernet/Wi-Fi, USB, storage) to the Linux kernel.
+- **DTB (*Device Tree Blob*)**: **mainline Linux kernel** `.dtb` file located on the FAT32 `BOOT` partition (`/boot/dtb/amlogic/*.dtb`) and referenced in `/boot/armbianEnv.txt` (`fdtfile=...`) to describe the board's hardware to Linux. **Not to be confused** with the *proprietary factory DTB* stored in raw `reserved` eMMC space (present only in Method 2 assets so U-Boot `2015.01` can locate its internal table, incompatible with mainline Linux, and never passed to Armbian — see [Wiki Chapter 01 §3](docs/en/01-boot-and-layout.md#factory-dtb-in-reserved-asset--u-boot-vs-mainline-linux-dtb-bootdtb)).
 
 ### Script overview
 
@@ -446,6 +446,8 @@ Found a bug or working on support for a new board? Attach the relevant logs in *
   **No** when installing Armbian on models that already have a supported profile (as long as you can boot external media after enabling *multiboot* via the *recovery* button). A `3.3V` UART connection ([Chapter 02](docs/en/02-uart-and-serial.md)) is only required for contributors extracting, auditing, and validating a profile for a new model (or diagnosing boards where the *recovery* button does not trigger).
 - **Can I install Armbian onto a SATA SSD, NVMe drive, or another USB drive while leaving eMMC without the OS?**
   Yes: the disk menu accepts `sd<X>` (SATA/USB) and `nvme<N>n<M>`, typically paired with `Generic / Standard` mode so eMMC-specific assets are not written to external drives. Keep in mind, however, that the Amlogic BootROM always loads the bootloader according to the board's fixed hardware boot order (eMMC / SPI / SD), so the bootloader already present on the board must keep *multiboot* active and be capable of reading the `BOOT` partition on that interface.
+- **Does the profile asset already include the Linux DTB, or can I extract the factory DTB from eMMC/Android to use in `armbianEnv.txt`?**
+  **No** to both — they are two completely distinct, incompatible DTBs. The DTB inside the eMMC `reserved` region (`40 MiB`, kept only in Method 2 assets and zeroed in Methods 1 and 3) is a proprietary *vendor* tree built for stock U-Boot and legacy Android kernels; Armbian's mainline Linux kernel (`6.x`) never uses it and cannot boot with it. Armbian's DTB always comes from the image's own mainline `.dtb` files under `/boot/dtb/` (on the FAT32 `BOOT` partition), selected via `fdtfile=` in `/boot/armbianEnv.txt` ([Wiki Chapter 01 §3](docs/en/01-boot-and-layout.md#factory-dtb-in-reserved-asset--u-boot-vs-mainline-linux-dtb-bootdtb)).
 
 ---
 

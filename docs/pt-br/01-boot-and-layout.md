@@ -12,7 +12,7 @@ Em dispositivos de consumo baseados em SoCs Amlogic, parte do processo de inicia
 
 - **Cadeia de boot (`user → boot0 → boot1`)**: ao falhar o bootloader na área `user` (`/dev/mmcblkX`), o SoC tenta as partições físicas `boot0` e `boot1`, que o wipe do instalador nunca apaga.
 - **Setor `0` vs. Setor `1`**: na MBR (DOS), o `fdisk` zera `0–439` e grava partições em `440–511`; em SoCs `GXL` (`S905X`) e posteriores, o bootloader Amlogic inicia no setor `1` (`byte 512`), permitindo que ambos convivam (a família `GXBB`/`S905` de 1ª geração lê a eMMC a partir do setor `0` e, por isso, possui suporte incerto / não validado).
-- **Partições proprietárias**: `reserved` (`36 MiB`) guarda a tabela Amlogic (`MPT`), DTBs e chaves exclusivas de fábrica (`AMLSECURITY`) que nunca podem ser clonadas; `env` (`116 MiB`) guarda as variáveis do U-Boot.
+- **Partições proprietárias e dois DTBs distintos**: `reserved` (`36 MiB`) guarda a tabela Amlogic (`MPT`), cópias do **DTB proprietário de fábrica** (usado apenas pelo U-Boot/Android legado, nunca pelo kernel do Armbian) e chaves exclusivas de fábrica (`AMLSECURITY`) que nunca podem ser clonadas; `env` (`116 MiB`) guarda as variáveis do U-Boot. Já o **DTB do Linux mainline** fica separado, como arquivo `.dtb` na partição FAT32 `BOOT` (`/boot/dtb/`).
 - **Ordem da Fase 1 no instalador**: sempre **`wipe` → `wipefs` → injeção do asset → `fdisk`**.
 - **Offsets do perfil**: `ASSET_OFFSET` posiciona o início do asset na eMMC; `LINUX_START_SECTOR` posiciona a partição 1 (`BOOT`) com margem segura após o fim do asset.
 
@@ -114,6 +114,25 @@ Após compactar as partições do Android com `ampart --mode dclone data::-1:4`,
 | `env` | `0x7400000` (`116 MiB`) | `8 MiB` | Ambiente do U-Boot: os primeiros `64 KiB` guardam o bloco ativo (CRC32 de 4 bytes + strings `chave=valor\0`); após `+64 KiB` pode restar cópia antiga inerte da doadora |
 | *(folga / GAP)* | `0x7C00000` (`124 MiB`) | `8 MiB` | Folga antes de `data` |
 | `data` | `0x8400000` (`132 MiB`) | Restante | Onde começaria a área de dados do Android (`132 MiB = 138.412.032 bytes`) |
+
+### DTB de fábrica na `reserved` (asset / U-Boot) vs. DTB do Linux mainline (`/boot/dtb/`)
+
+Um ponto essencial para não se confundir durante a extração e os testes é que **existem dois artefatos completamente distintos chamados de "DTB" (*Device Tree Blob*)** convivendo no ecossistema dessas placas — e eles **não são intercambiáveis**:
+
+| Característica | DTB proprietário de fábrica (`reserved` / Asset) | DTB do Linux mainline (`/boot/dtb/` / Armbian) |
+| :--- | :--- | :--- |
+| **Onde fica armazenado** | Área bruta da eMMC dentro da partição proprietária `reserved` (tipicamente a partir de `reserved + 4 MiB`, ou `40 MiB`), fora de qualquer partição MBR. | Arquivo comum (`.dtb`) dentro do sistema de arquivos **FAT32** da Partição 1 (`BOOT`), em `/boot/dtb/amlogic/meson-*.dtb`, apontado por `fdtfile=` em `/boot/armbianEnv.txt`. |
+| **Faz parte do asset do instalador?** | **Apenas no Método 2** (preservado junto com `reserved`). Nos **Métodos 1 e 3** ele é inteiramente apagado/zerado. | **Nunca.** Pertence exclusivamente à imagem do sistema Armbian, nunca ao asset do perfil `.conf`. |
+| **Quem lê e para que serve** | Lido pelo **U-Boot de fábrica** para montar o nó `partitions` (fonte secundária da tabela Amlogic) e o nó `unifykey` (`keyman`) — e, no sistema original, entregue ao kernel Android legado da Amlogic (`Linux 3.14` / `4.9` / `5.4`). | Carregado para a RAM pelo script `boot.scr` do Armbian e entregue via `booti` exclusivamente ao **kernel Linux mainline (`6.x`)** para descrever CPU, RAM, rede, USB, armazenamento e vídeo. |
+| **Compatibilidade** | Árvore *vendor* proprietária da Amlogic (nós e *bindings* específicos do Android); **incompatível com kernel Linux mainline**. | Árvore oficial *mainline* do kernel Linux; **não contém** o nó proprietário `partitions` esperado pelo U-Boot de fábrica. |
+
+*(Observação adicional: além desses dois, o próprio binário compilado do U-Boot — estágio BL33 dentro do FIP — também pode embutir uma árvore FDT mínima de controle interno para inicializar seus próprios drivers antes de ler a eMMC.)*
+
+> [!IMPORTANT]
+> **Três consequências práticas diretas para o seu trabalho na bancada:**
+> 1. **O kernel do Armbian nunca recebe o DTB da `reserved`:** ao iniciar o Armbian (por USB, SD ou eMMC), o `boot.scr` lê `fdtfile=` no `armbianEnv.txt`, carrega o arquivo `.dtb` mainline da partição FAT32 para a memória RAM (`$dtb_mem_addr`) e inicia o Linux com ele — ignorando qualquer DTB gravado na área bruta da eMMC.
+> 2. **Apagar ou zerar os DTBs da `reserved` (Métodos 1 e 3) não deixa o Linux sem DTB:** remover `reserved` afeta unicamente a tabela proprietária vista pelo U-Boot de fábrica; toda a detecção de periféricos no Armbian continua vindo normalmente de `/boot/dtb/` na partição `BOOT`.
+> 3. **Não tente extrair o DTB de `40 MiB` do dump/Android para usar como `fdtfile=` no Armbian:** passar um DTB *vendor* do Android para um kernel mainline impede o Linux de iniciar. No **Método 2**, as cópias do DTB de fábrica permanecem na `reserved` **unicamente** para que o U-Boot `2015.01` consiga montar sua tabela interna e localizar a partição `env`.
 
 ### Interação entre a tabela Amlogic, o `env` e a partição FAT32
 

@@ -23,7 +23,10 @@ Testes empíricos realizados em hardware na **HTV H8 (`SC2 / S905X4`, U-Boot `20
 | Válida | Zeradas | **Falha** (usa a cópia `MPT`) |
 | **Zerada** | **Zeradas** | **Inicia normalmente** (faz fallback para a MBR e enxerga a FAT32) |
 
-Zerar os `64 MiB` inteiros da partição `reserved` dentro do arquivo do asset elimina de uma só vez a EPT, todas as cópias do DTB e qualquer contêiner de chaves `AMLSECURITY` do dispositivo doador, preservando apenas o **FIP na área `user` (`0–4 MiB`)** e o **`env` limpo (`116–124 MiB`)**.
+Zerar os `64 MiB` inteiros da partição `reserved` dentro do arquivo do asset elimina de uma só vez a EPT, todas as cópias do DTB de fábrica e qualquer contêiner de chaves `AMLSECURITY` do dispositivo doador, preservando apenas o **FIP na área `user` (`0–4 MiB`)** e o **`env` limpo (`116–124 MiB`)**.
+
+> [!NOTE]
+> **Zerar os DTBs da `reserved` não afeta o DTB do Linux/Armbian:** os DTBs apagados aqui são exclusivamente as árvores proprietárias de fábrica do U-Boot/Android (`40 MiB`), incompatíveis com kernel mainline. O DTB real utilizado pelo kernel Linux do Armbian é o arquivo `.dtb` mainline localizado na partição FAT32 `BOOT` (`/boot/dtb/`, apontado por `fdtfile=` em `/boot/armbianEnv.txt`), que o `boot.scr` carrega direto para a RAM em todo boot — detalhes no [Capítulo 01 §3](01-boot-and-layout.md#dtb-de-fábrica-na-reserved-asset--u-boot-vs-dtb-do-linux-mainline-bootdtb).
 
 ### Diferença prática entre Método 3 e Método 1 na HTV H8
 
@@ -136,7 +139,7 @@ RESERVED_SIZE_MIB=64    # tamanho de reserved, em MiB (ampart)
 ENV_MIB=116             # início de env, em MiB (ampart)
 ENV_SIZE_MIB=8          # tamanho de env, em MiB (ampart)
 
-# 1. Zerar toda a partição reserved: remove EPT, DTBs e chaves da doadora
+# 1. Zerar toda a partição reserved: remove EPT, DTBs de fábrica e chaves da doadora
 tools/clean_asset.sh reserved "$IMG" "$RESERVED_MIB" "$RESERVED_SIZE_MIB"
 
 # 2. Zerar tudo após o bloco 0 ativo da partição env
