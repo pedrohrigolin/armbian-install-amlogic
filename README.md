@@ -1,1479 +1,470 @@
-# Armbian Installer for AMLogic TV Boxes
+# Armbian Installer for Amlogic Devices
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![Version](https://img.shields.io/badge/Version-v2.0-purple.svg)](https://github.com/pedrohrigolin/armbian-install-amlogic)
+[![License: GPL-2.0-or-later](https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg)](LICENSE)
 [![Shell Script](https://img.shields.io/badge/Shell_Script-Bash-green.svg)](https://www.gnu.org/software/bash/)
 [![Armbian](https://img.shields.io/badge/Armbian-Focused-orange.svg)](https://www.armbian.com/)
-[![AMLogic](https://img.shields.io/badge/AMLogic-S905X%2FX2%2FX3-blue.svg)](https://en.wikipedia.org/wiki/Amlogic)
+[![Amlogic](https://img.shields.io/badge/Amlogic-Focused-blue.svg)](https://en.wikipedia.org/wiki/Amlogic)
 
 > **Language / Idioma:** [English](README.en.md) | **[🟢 Português]**
 
-Instalador automatizado para transferir **Armbian** de pendrive/SD para eMMC em TV Boxes AMLogic, com suporte especial para dispositivos com bootloader locked. Desenvolvido especificamente para Armbian, mas adaptável para outras distribuições Linux ARM com conhecimentos técnicos.
+Instalador automatizado para transferir o **Armbian** (em formato de partição dupla, iniciado por pendrive ou cartão SD) para o armazenamento interno (**eMMC**) ou para outros discos de destino (**SATA, NVMe, USB e cartão SD**) em dispositivos baseados em **SoCs Amlogic**, com suporte especializado para aparelhos com bootloader travado de fábrica — como **TV Boxes originalmente embarcadas com Android**.
 
-**Autor:** [Pedro Rigolin](https://github.com/pedrohrigolin)
+> [!NOTE]
+> **Novo por aqui e quer apenas instalar?** Vá direto ao [Guia Rápido (Como Usar em 2 Etapas)](#-guia-rápido-como-usar-em-2-etapas) e confira se o seu aparelho está na lista de [Dispositivos Suportados](#-dispositivos-suportados-e-modos-de-operação). Se quiser entender a arquitetura de boot, os mecanismos de segurança ou portar um novo dispositivo, as seções seguintes e a [Wiki Técnica](docs/pt-br/README.md) detalham todo o processo.
 
-**Projeto:** Desenvolvido para o [Projeto TVBox](https://github.com/projetotvbox) do **Instituto Federal de São Paulo (IFSP)**, Campus Salto
+- **O que é:** um instalador interativo (`bash` + `dialog`) acompanhado de três scripts injetores que copiam o Armbian que já está rodando por mídia externa para a memória interna (**eMMC**) ou para outro disco conectado ao aparelho.
+- **Para quem é e para que serve:** dispositivos Amlogic com bootloader de fábrica (como **TV Boxes com Android**) — e também **SBCs Amlogic** quando utilizadas com imagens de **partição dupla** (`BOOT` em FAT32 + `ROOTFS` em `ext4`, procedimento teórico ainda não testado em SBC física). Nesses cenários, o instalador oficial do Armbian (`armbian-install` / `nand-sata-install`) não funciona porque recria o disco em uma única partição `ext4`.
+- **Propósito:** tornar a instalação na eMMC segura, auditável e repetível (inclusive na gravação em lote de múltiplas unidades a partir do mesmo pendrive, regenerando identidades de rede e sistema), com perfis validados por modelo e documentação aberta para adicionar novos aparelhos.
+- **Fora do escopo oficial:** outras distribuições além do Armbian; pull requests de perfis para **SBCs** com U-Boot mainline (documentadas apenas como guia teórico para uso local no [Capítulo 10 da Wiki](docs/pt-br/10-bonus-adding-sbcs.md)); e a família `GXBB` (`S905` de 1ª geração), cujo suporte permanece incerto e não testado em hardware físico. Por padrão, PRs nesses cenários não são aceitos — caso queira discutir ou propor algo relacionado, abra antes um tópico em **[GitHub Discussions](https://github.com/pedrohrigolin/armbian-install-amlogic/discussions)**.
+
+```mermaid
+flowchart LR
+    A["Imagem Armbian (partição dupla)"] -->|"Etapa 1: install-to-*.sh"| B["Pendrive/SD com instalador, perfis e assets"]
+    B -->|"Etapa 2: boot no aparelho + armbian-install-amlogic"| C["eMMC (ou outro disco) com Armbian"]
+```
+
+> [!WARNING]
+> **Operação destrutiva e substituição do Android:** tanto a ativação inicial do *multiboot* (que reescreve as variáveis de inicialização do U-Boot) quanto a instalação na **eMMC** (que apaga integralmente os dados e partições do disco selecionado) fazem com que **o Android original deixe de iniciar**. Faça backup de tudo o que for importante **antes** de ativar o *multiboot* ou confirmar a instalação — caso esteja portando ou testando um modelo novo, execute obrigatoriamente os backups completos da eMMC descritos no **[Capítulo 03 da Wiki](docs/pt-br/03-preparation-and-backups.md)**.
 
 ---
 
 ## 📑 Sumário
 
-- [📦 Sobre o Projeto TVBox](#-sobre-o-projeto-tvbox)
-- [🔍 Visão Geral](#-visão-geral)
-  - [🎯 Contexto e Motivação](#-contexto-e-motivação)
-  - [📋 Estrutura Esperada do Dispositivo de Boot](#-estrutura-esperada-do-dispositivo-de-boot)
-  - [🔧 Compatibilidade e Adaptabilidade](#-compatibilidade-e-adaptabilidade)
-- [✨ Características](#-características)
-- [🚀 Quick Start](#-quick-start)
-  - [Instalação em Sistema Rodando](#instalação-em-sistema-rodando)
-  - [Instalação em Imagem .img](#instalação-em-imagem-img)
-- [🔧 Instalação Manual](#-instalação-manual)
-  - [Em Sistema Rodando](#em-sistema-rodando)
-  - [Em Imagem via losetup](#em-imagem-via-losetup)
-- [📱 Uso](#-uso)
-  - [Fluxo de Instalação](#fluxo-de-instalação)
-  - [Modos de Operação](#modos-de-operação)
-- [🔧 Detalhes Técnicos](#-detalhes-técnicos)
-  - [Dependências](#dependências)
-  - [Arquitetura do Projeto](#arquitetura-do-projeto)
-  - [Layout de Partições](#layout-de-partições)
-  - [Fluxo Interno Detalhado](#fluxo-interno-detalhado)
-- [🔬 Extração de Variáveis U-Boot](#-extração-de-variáveis-u-boot-hardcore-mode)
-  - [🎯 Filosofia: "Cada Box é um Universo"](#-filosofia-cada-box-é-um-universo)
-  - [⚠️ Pré-Requisitos Obrigatórios](#️-pré-requisitos-obrigatórios)
-  - [Método 1: Wipe & Auto-Regeneration](#método-1-wipe--auto-regeneration-exemplo-htv-h8)
-  - [Método 2: Análise Ampart](#método-2-análise-ampart-exemplo-btv-e10-atv-a5)
-  - [🔧 Conversão de Offsets](#-conversão-de-offsets-referência-rápida)
-- [➕ Adicionando Novos Dispositivos](#-adicionando-novos-dispositivos)
-- [📋 Logs e Debug](#-logs-e-debug)
-- [💡 Notas Técnicas e Dicas Avançadas](#-notas-técnicas-e-dicas-avançadas)
-- [🔧 Troubleshooting](#-troubleshooting)
-- [🙏 Créditos](#-créditos)
-- [👥 Contribuidores](#-contribuidores)
-- [📄 Licença](#-licença)
-- [⚠️ Aviso Legal](#️-aviso-legal)
+- [🚀 Guia Rápido (Como Usar em 2 Etapas)](#-guia-rápido-como-usar-em-2-etapas)
+  - [Antes de começar](#antes-de-começar)
+  - [Glossário rápido](#glossário-rápido)
+  - [Visão geral dos scripts](#visão-geral-dos-scripts)
+  - [Etapa 1 — Preparar a mídia do Armbian (Injeção)](#etapa-1--preparar-a-mídia-do-armbian-injeção)
+  - [Etapa 2 — Instalar o Armbian no dispositivo (`armbian-install-amlogic`)](#etapa-2--instalar-o-armbian-no-dispositivo-armbian-install-amlogic)
+- [📋 Dispositivos Suportados e Modos de Operação](#-dispositivos-suportados-e-modos-de-operação)
+  - [Perfis validados](#perfis-validados)
+  - [Instalação com Perfil vs. Modo Genérico (`Generic / Standard`)](#instalação-com-perfil-vs-modo-genérico-generic--standard)
+- [🔍 Contexto e Motivação](#-contexto-e-motivação)
+  - [Por que o instalador oficial do Armbian falha em partição dupla](#por-que-o-instalador-oficial-do-armbian-falha-em-partição-dupla)
+  - [Por que criar duas partições não basta em bootloaders travados (O papel dos Assets)](#por-que-criar-duas-partições-não-basta-em-bootloaders-travados-o-papel-dos-assets)
+  - [Ecossistema de preparação da mídia Armbian](#ecossistema-de-preparação-da-mídia-armbian)
+  - [Compatibilidade e adaptação para outras distribuições](#compatibilidade-e-adaptação-para-outras-distribuições)
+- [✨ Funcionalidades e Garantias de Segurança (v2.0)](#-funcionalidades-e-garantias-de-segurança-v20)
+- [🧩 Detalhamento dos Injetores e Extras Opcionais](#-detalhamento-dos-injetores-e-extras-opcionais)
+  - [Comparativo técnico dos três injetores](#comparativo-técnico-dos-três-injetores)
+  - [Formato do asset na injeção: `.img.gz` ou `.img`?](#formato-do-asset-na-injeção-imggz-ou-img)
+  - [Extras opcionais (`extras/`)](#extras-opcionais-extras)
+- [🔧 Arquitetura Interna, Estrutura de Arquivos e Pipeline](#-arquitetura-interna-estrutura-de-arquivos-e-pipeline)
+  - [Estrutura do repositório e caminhos instalados](#estrutura-do-repositório-e-caminhos-instalados)
+  - [Anatomia dos arquivos de perfil (`.conf`)](#anatomia-dos-arquivos-de-perfil-conf)
+  - [Layout MBR criado no disco de destino](#layout-mbr-criado-no-disco-de-destino)
+  - [Fluxo interno detalhado do `armbian-install-amlogic.sh`](#fluxo-interno-detalhado-do-armbian-install-amlogicsh)
+- [📚 Documentação Técnica (Wiki) e Novos Dispositivos](#-documentação-técnica-wiki-e-novos-dispositivos)
+- [🩺 Logs, Diagnóstico e Solução de Problemas](#-logs-diagnóstico-e-solução-de-problemas)
+  - [Onde ficam os logs](#onde-ficam-os-logs)
+  - [Solução rápida de problemas comuns](#solução-rápida-de-problemas-comuns)
+- [❓ Perguntas Frequentes (FAQ)](#-perguntas-frequentes-faq)
+- [🙏 Agradecimentos](#-agradecimentos)
+- [📄 Licença e Aviso Legal](#-licença-e-aviso-legal)
 
 ---
 
-## 📦 Sobre o Projeto TVBox
+## 🚀 Guia Rápido (Como Usar em 2 Etapas)
 
-Este instalador foi desenvolvido como parte do **Projeto TVBox do IFSP Campus Salto**, uma iniciativa que visa dar novo propósito a dispositivos TV Box apreendidos pela Receita Federal.
+### Antes de começar
 
-O projeto realiza a descaracterização desses equipamentos, transformando-os em **mini PCs funcionais** com Linux, proporcionando:
-- Reutilização de hardware que seria descartado
-- Inclusão digital através de doações para comunidades
-- Redução de impacto ambiental (e-waste)
-- Capacitação técnica de estudantes
+1. **Confirme o suporte ao seu aparelho:** verifique se o seu modelo consta em [Dispositivos Suportados](#-dispositivos-suportados-e-modos-de-operação) ou se o seu caso se enquadra no modo `Generic / Standard` (leia o aviso de risco na Etapa 2 antes de usá-lo).
+2. **Tenha um pendrive ou cartão SD com Armbian em partição dupla que já inicie no aparelho:**
+   - Para converter uma imagem oficial padrão do Armbian (partição única) para o layout de partição dupla (`BOOT` FAT32 + `ROOTFS` `ext4`) já com os scripts necessários, utilize o [**`pedrohrigolin/armbian-amlogic-image-repacker`**](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker).
+   - Os scripts de boot utilizados na partição FAT32 (`aml_autoscript`, `s905_autoscript`, `emmc_autoscript` e `boot.scr`) estão em [**`pedrohrigolin/amlogic-bootscripts-Armbian`**](https://github.com/pedrohrigolin/amlogic-bootscripts-Armbian) (branch `main`), onde também está documentada a configuração de `armbianEnv.txt` e escolha do **DTB** da placa.
+   - Se o aparelho ainda estiver com o Android original e nunca iniciou por mídia externa, ative o *multiboot* uma única vez (via botão físico de *recovery* ou console UART, conforme instruções do repositório de *bootscripts* ou do [Capítulo 04 da Wiki](docs/pt-br/04-step0-uboot-env.md)). **Atenção:** ativar o *multiboot* altera as variáveis do U-Boot na eMMC de forma persistente e já substitui a inicialização do Android de fábrica — se precisar preservar o estado original, faça os backups antes dessa etapa.
+3. **Entenda por que existem 2 etapas:** as imagens do Armbian não trazem o `armbian-install-amlogic` embutido. Na **Etapa 1 (Injeção)** você copia o instalador, os perfis e os assets para dentro da sua mídia Armbian; na **Etapa 2 (Instalação)** você inicia o aparelho por essa mídia e executa o instalador para gravar o sistema na eMMC. Toda a injeção é automatizada pelos scripts abaixo — não é necessário copiar arquivos nem ajustar permissões manualmente.
 
-Este código foi desenvolvido especificamente para automatizar a instalação do Armbian em dispositivos AMLogic (S905X/X2/X3), facilitando o processo de reconfiguração em larga escala.
+### Glossário rápido
 
----
+- **Perfil (`.conf`)**: arquivo de configuração específico de um modelo de aparelho (define nome no menu, setor inicial das partições Linux, caminho do asset, deslocamento de gravação e hash SHA-256).
+- **Asset (`.img.gz` / `.img`)**: imagem binária gravada nos setores iniciais do disco **antes** das partições Linux, contendo o ambiente padronizado do U-Boot (`env`) e, quando exigido pela placa, o bootloader e a estrutura inicial validados para boot na eMMC.
+- **Injetor (`install-to-*.sh`)**: script auxiliar que instala o `armbian-install-amlogic`, os perfis selecionados, os assets e as extras opcionais dentro do pendrive/SD, de um arquivo `.img` ou de um Armbian já em execução.
+- **Multiboot**: configuração persistente de variáveis do U-Boot (gravada pelo `aml_autoscript`) que faz o aparelho procurar e executar `s905_autoscript` / `emmc_autoscript` em USB, SD ou eMMC em vez de iniciar o Android. Depois de ativado, o Android de fábrica não inicia mais.
+- **Bootloader travado (*locked*)**: firmware de inicialização gravado de fábrica pelo fabricante do aparelho que depende de offsets fixos, tabela proprietária Amlogic ou variáveis específicas de ambiente para localizar o sistema operacional.
+- **Dispositivo doador**: unidade física da qual um asset foi originalmente extraído em bancada (todos os assets publicados passam por sanitização para remover chaves, seriais e endereços MAC exclusivos dessa unidade).
+- **DTB (*Device Tree Blob*)**: arquivo `.dtb` referenciado em `/boot/armbianEnv.txt` (`fdtfile=...`) que descreve os componentes de hardware da placa (SoC, rede, USB, armazenamento) para o kernel Linux.
 
-## 🔍 Visão Geral
+### Visão geral dos scripts
 
-### 🎯 Contexto e Motivação
+| Script | Onde você executa | Função |
+| :--- | :--- | :--- |
+| [`install-to-device.sh`](install-to-device.sh) | PC Linux | Injeta o instalador e os perfis diretamente em um pendrive ou cartão SD **já gravado** com Armbian (**opção mais prática**). |
+| [`install-to-image.sh`](install-to-image.sh) | PC Linux | Injeta o instalador e os perfis dentro de um arquivo `.img` do Armbian **antes** de gravá-lo no pendrive ou cartão SD. |
+| [`install-to-system.sh`](install-to-system.sh) | Dentro do Armbian (no aparelho) | Injeta no sistema Armbian já iniciado pelo pendrive/SD (instala `dialog` via `apt` automaticamente se faltar). |
+| [`armbian-install-amlogic.sh`](armbian-install-amlogic.sh) | No aparelho alvo (`/usr/bin/armbian-install-amlogic`) | Transfere o Armbian em execução para a eMMC (ou outro disco alvo), criando o layout MBR duplo e gravando o asset do perfil. |
 
-O **Armbian padrão** utiliza uma **partição única em ext4**, mas muitos dispositivos AMLogic (especialmente TV Boxes dos SoCs S905X/X2/X3/X4) requerem um **particionamento dual** para funcionar corretamente:
+### Etapa 1 — Preparar a mídia do Armbian (Injeção)
 
-```
-Partição 1: BOOT (FAT32) → Kernel, DTB, scripts de boot
-Partição 2: ROOTFS (ext4) → Sistema de arquivos raiz
-```
-
-> 💡 **Precisa converter sua imagem Armbian para o formato dual partition?**  
-> O [armbian-amlogic-image-repacker](https://github.com/projetotvbox/armbian-amlogic-image-repacker) (também do Projeto TVBox) automatiza exatamente essa etapa — ele reempacota a imagem padrão do Armbian para a estrutura `BOOT (FAT32) + ROOTFS (ext4)` esperada por estes dispositivos.
-
-**O Problema:**  
-Quando o sistema Armbian é convertido para essa estrutura de 2 partições (necessária para esses dispositivos), o **instalador oficial do Armbian** (`armbian-install`) **para de funcionar**, pois foi projetado exclusivamente para partição única ext4.
-
-**A Solução:**  
-Este instalador **restaura a automação** de transferência do sistema para a eMMC interna, adaptado especificamente para a estrutura dual de partições exigida por TV Boxes AMLogic. Além disso, ele oferece:
-
-- ✅ **Instalação automatizada** de Armbian dual-partition para eMMC
-- ✅ **Injeção de variáveis U-Boot** ([por que isso?](#assets-u-boot-environment)) para dispositivos locked
-- ✅ **Interface interativa** (TUI) para seleção de dispositivos e perfis
-- ✅ **Suporte a perfis específicos** por dispositivo (offsets customizados)
-
-### 📋 Estrutura Esperada do Dispositivo de Boot
-
-O instalador assume que o sistema atual está rodando de um pendrive/cartão SD com a seguinte estrutura:
-
-```
-Partição 1: BOOT (FAT32, até 512MB)
-Partição 2: ROOTFS (ext4, restante do espaço)
-```
-
-### 🔧 Compatibilidade e Adaptabilidade
-
-**Este instalador foi desenvolvido especificamente para o Armbian**, otimizado para sua estrutura de boot e arquivos de configuração (`armbianEnv.txt`, DTBs, etc.).
-
-#### Dispositivos Suportados
-
-| Dispositivo | SoC | Perfil | Status | Observações |
-|-------------|-----|--------|--------|-------------|
-| **HTV H8** | AMLogic S905X4 | `htv_h8.conf` | ✅ Testado | Offset 128 MB, variáveis regeneradas |
-| **BTV E10** | AMLogic S905X3 | `btv_e10.conf` | ✅ Testado | Offset 136 MB, estrutura Amlogic preservada |
-| **ATV A5** | AMLogic S905X3 | `atv_a5.conf` | ✅ Testado | Offset 136 MB, estrutura Amlogic preservada |
-| **Genérico** | AMLogic S905X/X2/X3/X4 | Sem perfil | ⚠️ Experimental | Offset padrão 128 MB, **sem injeção de variáveis U-Boot** |
-
-**Sobre a instalação genérica:**
-- ⚠️ Funciona apenas para dispositivos com **bootloader desbloqueado**
-- ⚠️ Não injeta variáveis U-Boot customizadas
-- ⚠️ Pode resultar em tela preta se o bootloader não encontrar o kernel
-- ✅ Útil para testes iniciais em novos dispositivos
-- 💡 Recomendado: Extrair variáveis U-Boot e criar perfil customizado
-
-#### Adaptação para Outras Distribuições
-
-**Pode ser adaptado para outras distribuições Linux?**
-
-✅ **Sim**, desde que a distribuição siga a mesma estrutura de partições (BOOT FAT32 + ROOTFS ext4). Exemplos:
-- Debian com particionamento similar
-- Ubuntu para ARM
-- Outras distros baseadas em Debian/Ubuntu
-
-⚠️ **Porém, requer conhecimentos técnicos**:
-- Entendimento de U-Boot e scripts de boot
-- Modificação de caminhos e arquivos de configuração no código
-- Ajuste de verificações específicas do Armbian
-- Testes extensivos para garantir boot correto
-
-**Recomendação:** Se você não tem experiência com bootloaders ARM e shell scripting avançado, use o instalador **apenas com Armbian** conforme projetado.
-
----
-
-## ✨ Características
-
-- ✅ **Interface interativa** com menus dialog
-- ✅ **Detecção automática** de discos eMMC disponíveis
-- ✅ **Perfis específicos** por dispositivo (ATV A5, BTV E10, HTV H8)
-- ✅ **Injeção de variáveis U-Boot** ([por que isso?](#assets-u-boot-environment)) para dispositivos locked
-- ✅ **Logging detalhado** para debug (`/tmp/armbian-install-amlogic.log`)
-- ✅ **Sistema de cleanup automático** (desmonta em caso de erro/interrupção)
-- ✅ **Verificação de dependências** com instalação automática
-- ✅ **Lock de instância única** (previne execuções simultâneas)
-- ✅ **Particionamento customizável** por perfil de dispositivo
-
----
-
-## 🚀 Quick Start
-
-### Entendendo os Scripts do Projeto
-
-Este repositório contém **três scripts distintos** com funções complementares — é importante não confundi-los:
-
-| Script | Função |
-|--------|--------|
-| `armbian-install-amlogic.sh` | **O instalador principal.** Transfere o Armbian do pendrive/SD para a eMMC interna do dispositivo. É ele que o usuário final executa no hardware alvo. |
-| `install-to-system.sh` | **Instalador de sistema.** Injeta o `armbian-install-amlogic.sh` e os perfis de dispositivos no sistema Armbian que já está rodando do pendrive/SD, preparando-o para a instalação na eMMC. |
-| `install-to-image.sh` | **Instalador de imagem.** Injeta o `armbian-install-amlogic.sh` e os perfis diretamente em um arquivo `.img` do Armbian, antes mesmo de ser flashado no pendrive/SD. Útil para quem quer preparar a imagem em um computador antes de levar ao hardware. |
-
-O fluxo típico é: usar `install-to-system.sh` ou `install-to-image.sh` para preparar o ambiente → bootar o dispositivo pelo pendrive/SD → executar `armbian-install-amlogic` para instalar na eMMC.
-
-### Formato dos Assets: `.img.gz` ou `.img`?
-
-Durante a instalação via `install-to-system.sh` ou `install-to-image.sh`, o instalador pergunta o formato do asset U-Boot para cada perfil selecionado:
-
-- **Comprimido (`.img.gz`) — recomendado:** ocupa significativamente menos espaço em disco (tipicamente 90%+ de redução). O `armbian-install-amlogic.sh` descomprime o asset automaticamente via `pigz` durante a injeção na eMMC, sem necessidade de descompressão prévia. Ideal para manter múltiplos perfis no pendrive/SD sem desperdiçar espaço.
-- **Descomprimido (`.img`):** elimina o overhead de descompressão no momento da instalação na eMMC. Relevante apenas em hardware com CPU muito limitada onde a descompressão via `pigz` seja um gargalo perceptível — o que raramente ocorre na prática.
-
-> **Recomendação:** use `.img.gz` na quase totalidade dos casos. A diferença de tempo de instalação é imperceptível na prática, e a economia de espaço é substancial.
-
----
-
-### Instalação em Sistema Rodando
-
-Use `install-to-system.sh` quando o sistema Armbian já está rodando diretamente do pendrive/SD no hardware alvo ou em qualquer máquina Debian/Ubuntu. O instalador detecta e instala automaticamente as dependências via `apt`, apresenta um menu interativo para seleção dos perfis e copia todos os arquivos necessários para os destinos corretos.
-
-> **📍 Contexto:** Execute no sistema Armbian do pendrive/SD, antes de rodar o `armbian-install-amlogic` para instalar na eMMC.
+No seu computador Linux (ou dentro do próprio Armbian rodando no aparelho, caso prefira a Opção C), clone o repositório e execute **um** dos três injetores:
 
 ```bash
-# Clone o repositório
-git clone https://github.com/projetotvbox/armbian-install-amlogic.git
+git clone https://github.com/pedrohrigolin/armbian-install-amlogic.git
 cd armbian-install-amlogic
-
-# Execute o instalador
-sudo chmod +x ./install-to-system.sh
-sudo ./install-to-system.sh
 ```
 
-O instalador irá:
-1. Verificar e instalar dependências automaticamente via `apt`
-2. Apresentar um checklist para seleção dos perfis de dispositivos desejados — incluindo a opção de instalação genérica (sem perfil específico)
-3. Para cada perfil com asset, perguntar o formato de instalação (`.img.gz` ou `.img`)
-4. Copiar o script principal, perfis e assets para os destinos corretos (`/usr/bin/` e `/etc/armbian-install-amlogic/`)
-5. Configurar as permissões adequadas
+#### Opção A — Direto em pendrive ou cartão SD já gravado (Recomendado no PC)
 
-Após a instalação, execute o instalador principal para transferir o sistema para a eMMC:
+Monte automaticamente a partição `ROOTFS` da mídia plugada no computador e injete os arquivos sem precisar regravar a imagem:
 
 ```bash
-sudo armbian-install-amlogic
+sudo ./install-to-device.sh
+# ou informe o dispositivo de bloco diretamente:
+sudo ./install-to-device.sh /dev/sdX
 ```
 
-### Instalação em Imagem .img
+#### Opção B — Em arquivo de imagem `.img` antes de gravar no pendrive/SD
 
-Use `install-to-image.sh` quando quiser preparar a imagem Armbian em um computador antes de flashá-la no pendrive/SD. O script anexa a imagem via `losetup`, identifica automaticamente a partição rootfs e injeta todos os arquivos, deixando a imagem pronta para uso.
-
-> **⚠️ Requisitos do host:** `dialog`, `pigz`, `losetup`, `blkid`, `fdisk`. O script verifica e lista quais estão faltando, mas **não instala automaticamente** — o sistema host pode ser qualquer distribuição Linux.
+Ideal se você quer deixar um arquivo `.img` mestre já preparado no PC para gravar vários pendrives ou cartões SD depois:
 
 ```bash
-# Clone o repositório
-git clone https://github.com/projetotvbox/armbian-install-amlogic.git
-cd armbian-install-amlogic
-
-# Execute o instalador passando o caminho da imagem como argumento
-sudo chmod +x ./install-to-image.sh
 sudo ./install-to-image.sh /caminho/para/Armbian.img
 ```
 
-O instalador irá:
-1. Verificar as dependências no sistema host
-2. Anexar a imagem como loop device via `losetup -fP` e identificar a partição rootfs (ext4) via `blkid`
-3. Apresentar um checklist para seleção dos perfis de dispositivos desejados — incluindo a opção de instalação genérica
-4. Para cada perfil com asset, perguntar o formato de instalação (`.img.gz` ou `.img`)
-5. Montar o rootfs, injetar os arquivos, sincronizar e desmontar com segurança
+Após concluir a injeção na imagem, grave o arquivo `.img` normalmente no seu pendrive ou cartão SD com sua ferramenta habitual.
 
-Após a injeção, a imagem está pronta para ser flashada no pendrive/SD. Ao bootar, execute:
+#### Opção C — Dentro do Armbian já em execução no aparelho
+
+Se você já iniciou o aparelho pelo pendrive/SD e tem acesso à rede (ou copiou o repositório para a mídia), injete diretamente no sistema ativo:
 
 ```bash
-sudo armbian-install-amlogic
+sudo ./install-to-system.sh
 ```
+
+**O que você escolherá no menu interativo de qualquer injetor:**
+1. **Perfis (`Select Device Profiles`)**: marque com `Espaço` um ou mais modelos de dispositivos (ou marque apenas a opção de instalação genérica caso não vá utilizar perfil específico);
+2. **Formato de cada asset**: **`Compressed (.img.gz)`** (recomendado — ocupa mais de 90% menos espaço na mídia e é descomprimido em tempo real durante a instalação) ou **`Uncompressed (.img)`**;
+3. **Extras opcionais (`Extras`)**: aviso de login no terminal (`MOTD`), wrapper de proteção antes do `armbian-install`/`nand-sata-install` oficial e atalho **Instalar Sistema** no menu gráfico.
+
+### Etapa 2 — Instalar o Armbian no dispositivo (`armbian-install-amlogic`)
+
+1. Inicie o aparelho pelo pendrive ou cartão SD preparado na Etapa 1 e execute o instalador via terminal/SSH (ou pelo atalho **Instalar Sistema** no menu de aplicativos do ambiente gráfico):
+
+   ```bash
+   sudo armbian-install-amlogic
+   ```
+
+2. Siga as **5 telas interativas**:
+   1. **Disco de destino (`Select target disk`)**: selecione a eMMC interna (tipicamente `/dev/mmcblk1` ou `/dev/mmcblk2`) ou outro disco conectado (SATA, NVMe, USB, SD). Por segurança, o disco de onde o sistema atual está rodando é ocultado automaticamente;
+   2. **Perfil do dispositivo (`Select Device Model`)**: escolha o perfil exato do seu modelo (ou a opção `Generic / Standard Installation (No U-Boot Mod)` — registrada internamente como `Generic / Standard` — apenas nos casos descritos abaixo);
+   3. **Modo de limpeza (`Wipe mode`)**: escolha **`Auto`** (recomendado), **`Full`** ou **`Partial`**;
+   4. **Confirmação final (`!!! CRITICAL WARNING !!!`)**: revise o disco alvo, o perfil selecionado e o modo de limpeza. Ao confirmar, a pré-validação confere matematicamente os limites de setores e o hash `ASSET_SHA256` antes de apagar qualquer byte;
+   5. **Conclusão (`Installation Complete`)**: aguarde a cópia e configuração automática dos UUIDs. Ao final, aceite desligar o aparelho, **remova o pendrive/cartão SD** e ligue-o novamente para iniciar direto da eMMC.
+
+3. **Como confirmar que o sistema iniciou pelo disco instalado:** após o primeiro boot sem o pendrive/SD, confira no terminal que a raiz (`/`) está montada na partição `p2` do disco de destino e que o marcador de instalação está ativo:
+
+   ```bash
+   findmnt -n -o SOURCE /                        # ex.: /dev/mmcblk1p2 ou /dev/mmcblk2p2
+   grep '^INSTALLED=true$' /etc/armbian-image-release
+   ```
+
+> [!WARNING]
+> **Cuidado ao selecionar `Generic / Standard Installation (No U-Boot Mod)`:** o modo genérico **não grava bootloader nem ambiente U-Boot** no disco de destino — ele apenas limpa o disco e cria as partições `BOOT` e `ROOTFS` a partir de `136 MiB`. Se o seu aparelho tem bootloader travado de fábrica (como a maioria das TV Boxes com Android) e ainda não possui perfil na lista, o wipe da eMMC apagará o ambiente original e **o aparelho poderá não iniciar pela eMMC** (tela preta ou loop de boot). Para modelos ainda não suportados, crie um perfil dedicado seguindo a [Wiki Técnica](docs/pt-br/README.md).
 
 ---
 
-## 🔧 Instalação Manual
+## 📋 Dispositivos Suportados e Modos de Operação
 
-> Use esta seção apenas se preferir não utilizar os instaladores automáticos, ou se precisar de maior controle sobre o processo.
+### Perfis validados
 
-### Em Sistema Rodando
+Todos os perfis oficiais abaixo foram extraídos, sanitizados, auditados com `tools/scan_asset.py` e validados em hardware real com múltiplos ciclos de reinicialização a frio e a quente:
 
-> **📍 Contexto:** Os comandos abaixo devem ser executados **no sistema Armbian rodando do pendrive/cartão SD**.
+| Dispositivo | SoC / Placa de referência | Perfil (`.conf`) | Método | `ASSET_OFFSET` | `LINUX_START_SECTOR` | Características técnicas |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **ATV A5** | Amlogic SM1 (`S905X3`) — `sm1_ac214_v1` | `atv_a5.conf` | Método 2 | `0` | `278528` (`136 MiB`) | Dump até `data` com tabela Amlogic preservada e chaves limpas |
+| **BTV B9** | Amlogic GXL (`S905X`) — `gxl_p212_v1` | `btv_b9.conf` | Método 2 | `0` | `278528` (`136 MiB`) | Dump até `data` com 2 slots `AMLSECURITY` limpos; MAC via `machine-id` |
+| **BTV E10** | Amlogic G12A (`S905X2`) — `g12a_u21x_v1` | `btv_e10.conf` | Método 2 | `0` | `278528` (`136 MiB`) | Dump até `data` com tabela Amlogic preservada e chaves limpas |
+| **HTV H8** | Amlogic SC2 (`S905X4`) — `sc2_ah212` | `htv_h8.conf` | Método 3 | `0` | `278528` (`136 MiB`) | Dump com `reserved` zerada; inclui FIP validado na área `user` |
+| **HTV H8 (`Envs Only`)** | Amlogic SC2 (`S905X4`) — `sc2_ah212` | `htv_h8_envs_only.conf` | Método 1 | `237568` (`116 MiB`) | `262144` (`128 MiB`) | Grava apenas o `env` (`8 MiB`); usa bootloader original de `boot0`/`boot1` |
+| **`Generic / Standard`** | `GXL` (`S905X`) e posteriores | Sem perfil | — | — | `278528` (`136 MiB`) | **Sem gravação de asset**; exclusivo para bootloaders já desbloqueados/independentes |
 
-#### 1. Descompactar Assets (Opcional)
+- **Identificação comercial e revisões de placa:** os nomes comerciais (**ATV**, **BTV**, **HTV**) correspondem à serigrafia/rótulo externo do aparelho. Fabricantes de TV Boxes frequentemente lançam revisões internas distintas de PCB, eMMC ou DRAM mantendo o mesmo nome comercial — se você testar um perfil oficial em outra revisão ou lote do mesmo modelo, relate o resultado em **[GitHub Discussions](https://github.com/pedrohrigolin/armbian-install-amlogic/discussions)**.
+- **Qual perfil da HTV H8 escolher?** Ambos funcionam de forma idêntica no uso diário: `htv_h8_envs_only.conf` grava apenas `8 MiB` de variáveis e confia no bootloader original presente nas partições físicas `boot0`/`boot1` (`eMMC boot @ 1`), enquanto `htv_h8.conf` grava também o bootloader (FIP) validado na área `user` (`eMMC boot @ 0`), oferecendo proteção extra contra diferenças de `boot0` entre lotes de fábrica.
+- **Família `GXBB` (`S905` de 1ª geração, sem sufixo `X`/`W`/`L`/`D`/`X2`/`X3`/`X4`):** não testada em hardware físico até o momento e com **suporte incerto**, pois na família `GXBB` prevê-se que a BootROM leia o cabeçalho de boot na eMMC a partir do setor `0` (conflitando com a tabela MBR gravada pelo `fdisk` — detalhes no [Capítulo 01 §2.1](docs/pt-br/01-boot-and-layout.md#21-onde-a-bootrom-procura-o-bootloader)). Antes de qualquer PR envolvendo essa família, abra uma conversa em **[GitHub Discussions](https://github.com/pedrohrigolin/armbian-install-amlogic/discussions)**.
 
-Os assets `.img.gz` são resolvidos automaticamente pelo instalador. Descompacte manualmente apenas se preferir eliminar o overhead de descompressão:
+### Instalação com Perfil vs. Modo Genérico (`Generic / Standard`)
 
-```bash
-cd armbian-install-amlogic/assets/ && gunzip -k *.img.gz && cd ../..
-```
+- **Instalação com Perfil (recomendada para todos os modelos suportados):** carrega automaticamente o `LINUX_START_SECTOR` seguro calculado para a placa, valida o hash `ASSET_SHA256` do asset antes do wipe e grava no offset exato o ambiente U-Boot (e bootloader, nos Métodos 2 e 3) necessário para que o firmware de fábrica encontre `emmc_autoscript` na partição FAT32 após a limpeza da eMMC.
+- **Modo `Generic / Standard`:** realiza todo o fluxo de wipe, particionamento duplo (`BOOT` FAT32 em `278528` setores / `136 MiB` + `ROOTFS` `ext4`), cópia via `rsync`, geração de `fstab`/`armbianEnv.txt` e renovação de identidade (`machine-id`/MAC/SSH), mas **não injeta nenhum asset**. Só deve ser usado quando o bootloader reside fora da área apagada (por exemplo, em SPI NOR Flash configurada) ou quando você está instalando em um disco secundário (SATA/NVMe/USB) mantendo o bootloader funcional em outra mídia.
 
-#### 2. Copiar Script Principal
-
-```bash
-sudo cp armbian-install-amlogic.sh /usr/bin/armbian-install-amlogic
-sudo chmod +x /usr/bin/armbian-install-amlogic
-```
-
-#### 3. Copiar Configurações e Assets
-
-```bash
-sudo cp -r armbian-install-amlogic /etc/
-```
-
-#### 4. Definir Permissões
-
-```bash
-sudo chmod -R 755 /etc/armbian-install-amlogic
-sudo find /etc/armbian-install-amlogic -type f -exec chmod 644 {} \;
-```
-
-#### 5. Executar
-
-```bash
-sudo armbian-install-amlogic
-```
-
-### Em Imagem via losetup
-
-Para injetar o instalador em uma imagem `.img` sem usar o `install-to-image.sh`:
-
-#### 1. Anexar a imagem como loop device
-
-```bash
-LOOP_DEV=$(sudo losetup -fP --show /caminho/para/Armbian.img)
-echo "Loop device: $LOOP_DEV"
-```
-
-#### 2. Identificar a partição rootfs
-
-```bash
-# Lista as partições e seus tipos de filesystem
-sudo blkid ${LOOP_DEV}p*
-```
-
-A partição rootfs será a de tipo `ext4`, geralmente `${LOOP_DEV}p2`.
-
-#### 3. Montar o rootfs
-
-```bash
-sudo mkdir -p /mnt/armbian-rootfs
-sudo mount ${LOOP_DEV}p2 /mnt/armbian-rootfs
-```
-
-#### 4. Injetar os arquivos
-
-```bash
-# Script principal
-sudo cp armbian-install-amlogic.sh /mnt/armbian-rootfs/usr/bin/armbian-install-amlogic
-sudo chmod +x /mnt/armbian-rootfs/usr/bin/armbian-install-amlogic
-
-# Perfis e assets
-sudo mkdir -p /mnt/armbian-rootfs/etc/armbian-install-amlogic
-sudo cp -r armbian-install-amlogic/profiles /mnt/armbian-rootfs/etc/armbian-install-amlogic/
-sudo cp -r armbian-install-amlogic/assets   /mnt/armbian-rootfs/etc/armbian-install-amlogic/
-
-# Permissões
-sudo chmod -R 755 /mnt/armbian-rootfs/etc/armbian-install-amlogic
-sudo find /mnt/armbian-rootfs/etc/armbian-install-amlogic -type f -exec chmod 644 {} \;
-```
-
-#### 5. Desmontar e liberar o loop device
-
-```bash
-sync
-sudo umount /mnt/armbian-rootfs
-sudo losetup -d "$LOOP_DEV"
-```
-
-A imagem está pronta para ser flashada.
+> [!TIP]
+> **Quer usar este instalador em uma SBC Amlogic (Banana Pi M2 Pro, Radxa Zero, Odroid C4/N2, Libre Computer Le Potato) com imagem de partição dupla?**
+> Na maioria das SBCs sem SPI Flash dedicada, o wipe da eMMC apaga o U-Boot mainline — logo, o modo `Generic / Standard` sozinho deixaria a placa sem bootloader. Por padrão, o repositório não aceita PRs de perfis de SBCs (se quiser discutir um caso específico antes, use o **[GitHub Discussions](https://github.com/pedrohrigolin/armbian-install-amlogic/discussions)**), mas o **[Capítulo 10 (Bônus) da Wiki](docs/pt-br/10-bonus-adding-sbcs.md)** documenta como extrair o `u-boot.bin` da própria imagem Armbian e montar um perfil `.conf` local *(procedimento teórico, ainda não testado em SBC física)*.
 
 ---
 
-## 📱 Uso
+## 🔍 Contexto e Motivação
 
-O instalador apresenta uma interface interativa (TUI) que guiará você através do processo:
+### Por que o instalador oficial do Armbian falha em partição dupla
 
-### Fluxo de Instalação
+As imagens oficiais distribuídas pelo **Armbian** utilizam uma **única partição `ext4`** contendo tanto `/boot` quanto o restante do sistema de arquivos raiz. Por outro lado, dispositivos Amlogic equipados com bootloader de fábrica — **especialmente TV Boxes originalmente embarcadas com Android** (SoCs `S905X`, `S905W`, `S905L`, `S905X2`, `S905Y2`, `S905X3`, `S905X4` e similares) — dependem da cadeia de scripts `aml_autoscript` / `s905_autoscript` / `emmc_autoscript` interpretada pelo U-Boot original do fabricante, que exige ler os arquivos de inicialização a partir de uma partição **FAT32** separada:
 
-1. **Seleção do disco eMMC de destino**
-   - Detecta automaticamente discos disponíveis
-   - Exclui o disco atual do sistema
+```text
+Partição 1 (p1): BOOT   (FAT32, 512 MiB) → kernel (Image / uInitrd / uImage), dtb/, boot.scr, armbianEnv.txt, emmc_autoscript
+Partição 2 (p2): ROOTFS (ext4, restante) → sistema de arquivos raiz Linux (/)
+```
 
-2. **Seleção do perfil do dispositivo**
-   - Lista perfis disponíveis (ATV A5, BTV E10, HTV H8)
-   - Opção "Generic" para dispositivos não listados
+Quando uma imagem do Armbian é adaptada para essa estrutura de **duas partições**, surge um problema geral de compatibilidade: **o instalador oficial do Armbian (`armbian-install` / `nand-sata-install`) deixa de funcionar**. Como ele foi projetado assumindo layout de partição única, executá-lo recria o disco alvo sem a partição FAT32 `BOOT` separada (ou gera um `/etc/fstab` sem o ponto de montagem `/boot` em `vfat`), quebrando a inicialização.
 
-3. **Confirmações de segurança**
-   - Avisos sobre apagamento de dados
-   - Confirmação de dispositivo correto
+Esse problema **não se restringe às TV Boxes com Android — ele afeta também as SBCs Amlogic** (como Banana Pi M2 Pro, Radxa Zero, Odroid C4/N2 e Le Potato). Embora essas SBCs rodem nativamente imagens Armbian padrão em partição única `ext4`, qualquer projeto ou distribuição derivada que utilize uma **imagem Armbian em partição dupla** (`FAT32 + ext4`) esbarra na mesma limitação do `armbian-install` oficial e precisa de um instalador capaz de criar, copiar e configurar os dois sistemas de arquivos separadamente.
 
-4. **Instalação automática**
-   - Wipe do disco
-   - Injeção de variáveis U-Boot (se aplicável)
-   - Particionamento e formatação
-   - Cópia de dados
-   - Configuração de boot
+### Por que criar duas partições não basta em bootloaders travados (O papel dos Assets)
 
-### Modos de Operação
+Em uma TV Box Amlogic com bootloader de fábrica, limpar a eMMC e criar as partições `BOOT` (FAT32) e `ROOTFS` (`ext4`) **não é suficiente** para o sistema iniciar:
 
-#### 1. Instalação com Perfil (Recomendado)
+1. **O firmware original armazena estruturas vitais nos primeiros megabytes da área `user` da eMMC** (tipicamente entre `0` e `132 MiB`): uma cópia do bootloader (FIP), a tabela de partições proprietária da Amlogic (`EPT`/`MPT` e cópias do DTB dentro da região `reserved`) e a partição `env` onde ficam salvas as variáveis do U-Boot (incluindo o *multiboot* que ensina o aparelho a procurar `s905_autoscript` e `emmc_autoscript`).
+2. **Durante a limpeza (wipe) ou o particionamento MBR da eMMC**, essas regiões são apagadas ou invalidadas.
+3. **Cada geração de SoC e U-Boot de fábrica reage de um jeito diferente a essa limpeza**:
+   - Em algumas placas (como a **HTV H8** com SoC SC2 / U-Boot `2019.01`), a BootROM carrega o bootloader de backup gravado em `boot0`/`boot1` e o U-Boot consegue ler o `env` em um endereço fixo de fallback (`116 MiB`) — bastando reinjetar o bloco de `8 MiB` de variáveis padronizadas (**Método 1 — `Envs Only`**);
+   - Em placas com U-Boot `2015.01` (como **ATV A5**, **BTV B9** e **BTV E10**), o U-Boot **exige** a tabela proprietária Amlogic intacta para localizar o `env`, mas convive pacificamente com a MBR no setor `0` — sendo necessário reinjetar os primeiros `132 MiB` compactados via `ampart` e sanitizados de chaves do doador (**Método 2**);
+   - Em outros firmwares `2019.01`, a simples presença de qualquer tabela Amlogic em `reserved` faz o U-Boot **ignorar a MBR e ocultar a partição FAT32** (`Unrecognized filesystem type`) — exigindo manter o bootloader na área `user` mas zerar integralmente a região `reserved` para forçar o fallback para a MBR (**Método 3**).
 
-Selecione o perfil correspondente ao seu dispositivo. O instalador:
-- ✅ Carregará configurações específicas
-- ✅ Injetará variáveis do U-Boot (se necessário)
-- ✅ Aplicará offsets corretos de partições
-- ✅ Maximiza chances de boot bem-sucedido
+Os **assets** empacotados em `armbian-install-amlogic/assets/` encapsulam exatamente a solução validada para cada modelo — sempre com variáveis U-Boot padronizadas para boot mainline puro (sem resíduos do Android) e livres de dados individuais da placa doadora (`AMLSECURITY`, MAC Ethernet, número de série).
 
-**Dispositivos suportados:**
-- ATV A5 (S905X3)
-- BTV E10 (S905X2)
-- HTV H8 (S905X4)
+### Ecossistema de preparação da mídia Armbian
 
-#### 2. Instalação Genérica (Avançado)
+Este repositório atua como a etapa final de instalação no disco interno, trabalhando em conjunto com dois projetos complementares:
 
-Para dispositivos com bootloader desbloqueado ou não listados:
-- ⚠️ **Não injeta** variáveis do U-Boot
-- ⚠️ Usa offset conservador (128MB / setor 262144)
-- ⚠️ Pode resultar em tela preta em dispositivos locked
-- ℹ️ Use apenas se souber o que está fazendo
+- [**`pedrohrigolin/armbian-amlogic-image-repacker`**](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker) — utilitário automatizado que converte imagens oficiais padrão do Armbian (partição única `ext4`) para o formato de **partição dupla (`BOOT` FAT32 + `ROOTFS` `ext4`)** pronto para mídias USB/SD em dispositivos Amlogic;
+- [**`pedrohrigolin/amlogic-bootscripts-Armbian`**](https://github.com/pedrohrigolin/amlogic-bootscripts-Armbian) (branch `main`) — conjunto padronizado de scripts de inicialização (`aml_autoscript`, `s905_autoscript`, `emmc_autoscript`, `boot.scr` e `gxl-fixup.scr`) que habilita o *multiboot* limpo em SD, USB e eMMC.
 
-**Quando usar:**
-- Dispositivo tem bootloader desbloqueado
-- Você tem certeza de que não precisa de variáveis customizadas
-- Está testando um novo modelo
+### Compatibilidade e adaptação para outras distribuições
+
+O `armbian-install-amlogic` foi projetado especificamente para o **Armbian**:
+- Espera que o sistema em execução na mídia externa já esteja montado em estrutura dupla (`BOOT` em FAT32 montado em `/boot` + `ROOTFS` em `ext4` montado em `/`);
+- Lê e atualiza `/boot/armbianEnv.txt` (`rootdev=UUID=...`, `rootfstype=ext4` e template Amlogic com seleção de DTB caso o arquivo não exista) e marca `INSTALLED=true` em `/etc/armbian-image-release`;
+- Conhece e desfaz as regras específicas de fixação de MAC Ethernet criadas pelos scripts de primeiro boot do Armbian.
+
+Outras distribuições Linux ARM baseadas em Debian ou Ubuntu que utilizem o mesmo particionamento (`FAT32 + ext4`) **podem ser adaptadas** a partir deste código, mas isso exige ajustar no script a geração do arquivo de configuração de boot da distribuição (por exemplo, `extlinux.conf` ou `uEnv.txt` no lugar de `armbianEnv.txt`) e validar a cadeia de scripts U-Boot correspondente. Para usuários finais sem experiência em U-Boot e shell scripting de baixo nível, utilize o instalador exclusivamente com imagens Armbian.
 
 ---
 
-## 🔧 Detalhes Técnicos
+## ✨ Funcionalidades e Garantias de Segurança (v2.0)
 
-### Dependências
+- **Pré-validação matemática e criptográfica (`validate_layout`)**: antes de apagar qualquer setor do disco de destino, o instalador confirma a existência do asset, testa a integridade do arquivo comprimido (`gzip -t`), valida o hash `ASSET_SHA256` diretamente sobre o fluxo descomprimido e verifica matematicamente que `(ASSET_OFFSET × 512) + tamanho_descomprimido ≤ LINUX_START_SECTOR × 512` — impedindo qualquer sobreposição entre o asset e a partição `BOOT`.
+- **Lista estrita e inteligente de discos (`disk_skip_reason`)**: exibe apenas dispositivos de bloco elegíveis dos tipos `mmcblk<N>`, `sd<X>` e `nvme<N>n<M>` (onde `sd<X>` cobre discos **SATA**, drives USB e leitores de cartão). Ignora automaticamente — listando o motivo exato em `Skipped:` — partições físicas de boot da eMMC (`mmcblk*boot*`, `rpmb`), dispositivos virtuais (`loop`, `zram`, `nbd`, `dm-*`), o disco onde o sistema atual está rodando, leitores sem mídia, discos somente leitura, unidades com setor lógico diferente de `512` bytes (`4Kn`) e discos maiores que `2 TiB` (limite do formato MBR). Se o disco escolhido tiver partições montadas ou `swap` ativo, oferece desmontagem assistida e `swapoff` antes de iniciar.
+- **Três modos de limpeza (wipe) com medição real de velocidade**:
+  - **`Auto` (recomendado)**: utiliza descarte rápido via hardware (`blkdiscard -z` com garantia de zeros, ou `blkdiscard`) no disco inteiro sempre que o controlador suportar; quando não suportado, limpa o início e o fim com `dd`, mede a taxa real de escrita fora do cache inicial e só zera o restante do disco se ele tiver até `24 GiB` e o tempo estimado ficar em até `10 minutos` (discos de até `2 GiB` são sempre zerados por completo);
+  - **`Full`**: limpa o disco inteiro (via descarte de hardware quando disponível, ou zerando cada byte via `dd`);
+  - **`Partial`**: limpa apenas a região inicial — o maior valor entre `1 GiB` e o início da partição 1 (`LINUX_START_SECTOR × 512` bytes) — e os últimos `500 MiB` do disco (rápido em discos grandes, mantendo dados antigos fora dessas extremidades).
+- **Clonagem segura em lote (identidade única para cada aparelho instalado)**: instalar dezenas de aparelhos a partir do mesmo pendrive não gera clones idênticos na rede:
+  - **Reset de `machine-id`**: esvazia `/etc/machine-id` e converte `/var/lib/dbus/machine-id` em symlink para `/etc/machine-id` (sem seguir links no host), fazendo o `systemd` gerar um ID exclusivo no primeiro boot da eMMC (evitando duplicação de DHCP Client ID e de MAC derivado);
+  - **Remoção cirúrgica de MACs fixados na mídia viva**: desfaz endereços MAC literais gravados pelo primeiro boot do Armbian no pendrive (`/etc/netplan/20-eth-fixed-mac.yaml`, `cloned-mac-address` em perfis do NetworkManager, `MACAddress=` na seção `[Link]` de `/etc/systemd/network/*.network` e linhas `ethaddr=`/`eth1addr=` em `armbianEnv.txt`), verifica `MACAddressPolicy=persistent` em `99-default.link` e registra no log a origem real do MAC da placa (`sysfs` / `addr_assign_type`);
+  - **Regeneração das chaves SSH do host**: gera um novo par de chaves `/etc/ssh/ssh_host_*` exclusivo para o aparelho instalado via `ssh-keygen -A` (com backup temporário e rollback automático caso a geração falhe, sem tocar em chaves de usuário como `authorized_keys`);
+  - **Marcação de sistema instalado**: grava `INSTALLED=true` em `/etc/armbian-image-release`.
+- **Resolução resiliente de dependências**: instala automaticamente pacotes ausentes via `apt-get` com timeout curto (`30s` HTTP/HTTPS e `1` tentativa extra, evitando travamentos longos em redes sem internet), prioriza `pigz` (descompressão paralela) com fallback testado para `gzip` e verifica todos os binários exigidos no `$PATH` antes de adquirir o lock.
+- **Robustez de terminal e desmontagem garantida**: janelas `dialog` dimensionadas dinamicamente com clamp ao tamanho real do terminal (`dialog_size`, funcional inclusive em console serial UART `80x24`), trava atômica de instância única (`flock`), tratamento de sinais (`SIGINT`/`SIGTERM`/`SIGHUP`) preservando o código de saída e rotina `cleanup_mounts` auditada com `findmnt` antes de remover diretórios temporários.
 
-O script verifica e instala automaticamente as seguintes dependências:
+---
 
-- `pv` - Visualizador de progresso para operações de disco
-- `ncurses-bin` - Fornece `tput` (requerido pelo `dialog`)
-- `dialog` - Interface TUI para menus interativos
-- `dosfstools` - Ferramentas para sistema de arquivos FAT32 (`mkfs.vfat`)
-- `e2fsprogs` - Ferramentas para sistema de arquivos ext4 (`mkfs.ext4`)
-- `util-linux` - Fornece `lsblk`, `blkid`, `flock`, `dmesg`, `mount`, `umount`
-- `fdisk` - Editor de tabela de partições *(resolvido por detecção de binário: em sistemas onde já está incluído no `util-linux`, não é instalado separadamente)*
-- `parted` - Fornece `partprobe` para notificar o kernel sobre mudanças nas partições
-- `hexdump` - Inspeção de dados binários em hex *(resolvido por detecção de binário: `bsdextrautils` no Debian 11+, `bsdmainutils` no Ubuntu e versões anteriores)*
-- `pigz` - Compressão gzip paralela, utilizada na descompressão on-the-fly dos assets
-- `rsync` - Sincronização eficiente de arquivos
-- `udev` - Fornece `udevadm`
+## 🧩 Detalhamento dos Injetores e Extras Opcionais
 
-> ⚠️ **Aviso:** Os pacotes acima serão instalados automaticamente caso não estejam presentes no sistema. O script detecta automaticamente o pacote correto para `hexdump` e `fdisk` de acordo com a distribuição em uso, garantindo compatibilidade com Debian 11+, Ubuntu Focal e derivadas. Se preferir remover as dependências após a instalação, utilize `sudo apt remove <pacote>`. Atenção: pacotes como `util-linux` e `udev` são componentes essenciais do sistema — **não os remova** a menos que tenha certeza de que não são usados por outros programas.
+### Comparativo técnico dos três injetores
 
-### Arquitetura do Projeto
+| Característica | `install-to-device.sh` | `install-to-image.sh` | `install-to-system.sh` |
+| :--- | :--- | :--- | :--- |
+| **Alvo da injeção** | Mídia já gravada (`/dev/sdX`, `/dev/mmcblkX`, `/dev/nvmeXnY`) | Arquivo `.img` bruto via `losetup -fP` | Sistema Armbian em execução (`/`) |
+| **Ambiente de execução** | Qualquer distribuição Linux no PC | Qualquer distribuição Linux no PC | Debian/Ubuntu/Armbian rodando na placa |
+| **Dependências verificadas** | `awk`, `blkid`, `blockdev`, `clear`, `dialog`, `fdisk`, `find`, `findmnt`, `lsblk`, `mount`, `mountpoint`, `readlink`, `sed`, `sha256sum`, `stat`, `sync`, `tput`, `tr`, `umount`, `pigz`/`gzip` | `awk`, `blkid`, `clear`, `dialog`, `fdisk`, `find`, `losetup`, `mount`, `mountpoint`, `sha256sum`, `stat`, `sync`, `tput`, `umount`, `pigz`/`gzip` | Instala `dialog` automaticamente via `apt-get` se ausente; exige `pigz`/`gzip` e `sha256sum` |
+| **Validações de escrita** | Espaço livre na `ROOTFS` da mídia + `ASSET_SHA256` na origem e após gravação (com rollback automático) | Espaço livre na `ROOTFS` da imagem + `ASSET_SHA256` na origem e após gravação (com rollback) | Espaço livre em `/` + `ASSET_SHA256` na origem e após gravação (com rollback) |
 
-```
-armbian-install-amlogic/
-├── armbian-install-amlogic.sh      # Script principal do instalador
-└── armbian-install-amlogic/
-    ├── assets/                     # Variáveis do U-Boot (binários .img)
-    │   ├── uboot_envs_atv_a5.img.gz
-    │   ├── uboot_envs_btv_e10.img.gz
-    │   └── uboot_envs_htv_h8.img.gz
-    └── profiles/                   # Configurações por dispositivo
-        ├── atv_a5.conf
-        ├── btv_e10.conf
-        └── htv_h8.conf
-```
+*(Nos três injetores, qualquer perfil que possua `ASSET_SHA256` preenchido tem o fluxo descomprimido validado tanto no repositório local quanto no arquivo final gravado no destino — seja `.img.gz` ou `.img`. Em caso de divergência ou falha de escrita, o par `.conf` + asset daquele perfil é removido automaticamente para nunca deixar um perfil quebrado na mídia.)*
 
-#### Assets (U-Boot Environment)
+### Formato do asset na injeção: `.img.gz` ou `.img`?
 
-Os arquivos `.img` em `assets/` contêm variáveis de ambiente do U-Boot pré-configuradas. Esses binários são injetados diretamente na eMMC em offsets específicos, instruindo o bootloader onde encontrar o kernel Linux.
+Ao selecionar perfis que possuem asset, o injetor pergunta em qual formato você deseja armazená-los dentro da mídia:
 
-**Por que isso é necessário?**
+- **`Compressed (.img.gz)` (recomendado na quase totalidade dos casos)**: reduz um dump de `132 MiB` para poucos megabytes (economia típica superior a 90%), permitindo carregar todos os perfis do repositório no mesmo pendrive/SD sem desperdiçar espaço. Durante a instalação na eMMC, o `armbian-install-amlogic` descomprime o stream em tempo real via `pigz` (ou `gzip`) direto para o `dd`, com impacto de tempo imperceptível na prática.
+- **`Uncompressed (.img)`**: grava o binário já expandido (`8 MiB` no Método 1 ou `132 MiB` nos Métodos 2 e 3) dentro de `/etc/armbian-install-amlogic/assets/`. Útil apenas em cenários específicos de teste ou caso se deseje eliminar qualquer processamento de descompressão na placa alvo, exigindo atenção ao espaço livre da partição raiz da mídia.
 
-O bootloader de fábrica da **Amlogic** geralmente vem com variáveis U-Boot **restritivas**, permitindo boot apenas em sistemas específicos para os quais foram configurados originalmente.
+### Extras opcionais (`extras/`)
 
-**O problema:**
+Os componentes da pasta `extras/` são os únicos arquivos instalados fora de `/usr/bin/armbian-install-amlogic` e `/etc/armbian-install-amlogic/`. Por isso, os três injetores exibem uma tela dedicada (**`Extras`**) antes da confirmação final:
 
-1. **Fabricantes de TV Box** alteram essas variáveis para serem **mais permissivas**, facilitando:
-   - Boot em múltiplos sistemas operacionais
-   - Processos de recuperação
-   - Maior flexibilidade de firmware
+- **Aviso no login (`extras/motd-notice`)**: instalado em `/etc/update-motd.d/36-armbian-install-amlogic`, exibe um lembrete no terminal indicando `sudo armbian-install-amlogic` enquanto o sistema roda pela mídia externa. **Silencia-se automaticamente** no sistema instalado assim que `INSTALLED=true` é gravado em `/etc/armbian-image-release` (e pode ser silenciado manualmente na mídia adicionando `armbian-install-amlogic` a `MOTD_DISABLE` em `/etc/default/armbian-motd`).
+- **Wrapper de aviso para o instalador oficial (`extras/installer-warning`)**: instalado em `/usr/local/bin/armbian-install` e `/usr/local/bin/nand-sata-install` (apenas para os nomes que existirem no sistema alvo). Como `/usr/local/bin` precede `/usr/bin` e `/usr/sbin` no `$PATH`, os binários originais do Armbian permanecem intactos e atualizações de pacotes via `apt` não desfazem a proteção. Ao executar `armbian-install` sem argumentos em um terminal interativo, exibe um alerta recomendando `sudo armbian-install-amlogic` (com `Exit` por padrão e fallback em modo texto caso `dialog` não esteja disponível); chamadas não-interativas ou com parâmetros passam direto ao binário original.
+  - *Limitação conhecida:* o novo módulo interno de armazenamento do `armbian-config` executa sua rotina própria sem invocar `/usr/local/bin/armbian-install`, portanto não é interceptado por este wrapper — o aviso exibido no login (`motd-notice`) atua como mitigação para orientar o usuário logo ao abrir a sessão.
+- **Atalho no menu de aplicativos (`extras/armbian-install-amlogic.desktop` + `.svg`)**: instalado em `/usr/share/applications/` e `/usr/share/icons/hicolor/scalable/apps/`, adiciona o lançador **Instalar Sistema** / **Install System** em ambientes gráficos (XFCE, GNOME, KDE, Cinnamon), abrindo `sudo /usr/bin/armbian-install-amlogic` em terminal dedicado.
 
-2. **Durante o wipe/zeroing da eMMC**, essas variáveis permissivas customizadas pelos fabricantes são **apagadas**
+**Comportamento da pergunta e remoção manual:**
+- Na tela `Extras`, **`Install`** é a opção padrão; escolher **`Skip`** apenas deixa de instalar as extras na execução atual (**não** apaga extras já instaladas em uma injeção anterior); pressionar **`ESC`** cancela toda a injeção imediatamente sem modificar nada no destino. Nos caminhos compartilhados com o sistema (`/usr/local/bin/{armbian-install,nand-sata-install}` e `/etc/update-motd.d/36-armbian-install-amlogic`), o injetor confere um marcador interno próprio antes de sobrescrever, garantindo que scripts pré-existentes de terceiros nunca sejam substituídos (já o `.desktop` e o `.svg` usam nomes exclusivos do projeto).
+- Para remover manualmente todas as extras de um sistema ou imagem, basta apagar os cinco caminhos:
+  ```bash
+  sudo rm -f \
+    /usr/local/bin/armbian-install \
+    /usr/local/bin/nand-sata-install \
+    /etc/update-motd.d/36-armbian-install-amlogic \
+    /usr/share/applications/armbian-install-amlogic.desktop \
+    /usr/share/icons/hicolor/scalable/apps/armbian-install-amlogic.svg
+  ```
 
-3. **Após a instalação**, o bootloader volta às configurações restritivas da Amlogic de fábrica
+---
 
-4. **Resultado:** O sistema Armbian instalado **não consegue dar boot**, mesmo estando corretamente instalado
+## 🔧 Arquitetura Interna, Estrutura de Arquivos e Pipeline
 
-**A solução (Assets):**
+### Estrutura do repositório e caminhos instalados
 
-Os arquivos `.img` nos assets **preservam e reinjetam** as variáveis permissivas do fabricante após a instalação, garantindo que:
-- O Armbian boote corretamente da eMMC
-- Scripts de boot (`s905_autoscript`, `emmc_autoscript`) sejam encontrados
-- Boot alternativo por SD/USB continue funcionando
-- O sistema tenha a mesma flexibilidade do Android/firmware original
-
-**Quando os assets NÃO são necessários?**
-
-Se o seu dispositivo possui **bootloader desbloqueado ou já é permissivo de fábrica** (não foi customizado pelo fabricante), você pode usar tranquilamente a **instalação genérica** sem injeção de variáveis U-Boot. Neste caso:
-- O bootloader já procura kernels em múltiplas mídias (SD/USB/eMMC)
-- Não há variáveis customizadas que serão perdidas no wipe
-- A instalação funcionará normalmente sem os assets
-
-#### Profiles (Configuração por Dispositivo)
-
-Cada arquivo `.conf` contém:
-
-| Campo | Descrição |
-|-------|-----------|
-| `BOARD_NAME` | Nome legível do dispositivo (ex: "ATV A5 (S905X3)") |
-| `AUTHOR` | Autor do perfil |
-| `ENV_OFFSET` | Setor onde injetar as variáveis do U-Boot (geralmente 0) |
-| `ENV_FILE` | Caminho para o arquivo `.img` das variáveis |
-| `LINUX_START_SECTOR` | Setor inicial da primeira partição (customizado por dispositivo) |
-
-### Layout de Partições
-
-#### Configuração Padrão
-
-```
-eMMC Layout:
-┌─────────────────────┬──────────────────┬───────────────────────┐
-│  Reserved Area      │  BOOT (FAT32)    │   ROOTFS (ext4)       │
-│  (varia por perfil) │  (512MB)         │   (restante)          │
-│  Início → Offset    │  Offset+         │   Calculado           │
-└─────────────────────┴──────────────────┴───────────────────────┘
+```text
+<repositório>/
+├── armbian-install-amlogic.sh          → instalado em /usr/bin/armbian-install-amlogic
+├── install-to-device.sh                # Injetor para pendrive/SD já gravado (PC Linux)
+├── install-to-image.sh                 # Injetor para arquivo .img bruto (PC Linux)
+├── install-to-system.sh                # Injetor para Armbian já em execução
+├── armbian-install-amlogic/
+│   ├── profiles/*.conf                 → copiados para /etc/armbian-install-amlogic/profiles/
+│   └── assets/*.img.gz                 → copiados para /etc/armbian-install-amlogic/assets/
+├── extras/
+│   ├── motd-notice                     → /etc/update-motd.d/36-armbian-install-amlogic
+│   ├── installer-warning               → /usr/local/bin/{armbian-install,nand-sata-install}
+│   ├── armbian-install-amlogic.desktop → /usr/share/applications/
+│   └── armbian-install-amlogic.svg     → /usr/share/icons/hicolor/scalable/apps/
+├── tools/                              # Utilitários de bancada para engenharia de assets
+│   ├── find_nonzero.py                 # Mapeia setores não-zero após wipe (Método 1)
+│   ├── clean_asset.sh                  # Sanitização segura (keys, reserved, env, sector0)
+│   └── scan_asset.py                   # Auditoria estática read-only + --dump-env
+├── docs/
+│   ├── pt-br/                          # Wiki Técnica completa em Português (11 documentos: índice + Caps. 01–10)
+│   ├── en/                             # Wiki Técnica completa em Inglês (11 documentos: índice + Caps. 01–10)
+│   └── images/                         # Fotos reais de pontos UART nos PCBs
+├── CONTRIBUTING.md / CONTRIBUTING.en.md
+├── LICENSE                             # GNU GPL-2.0-or-later
+└── README.md / README.en.md
 ```
 
-- **Reserved Area**: Região inicial reservada para variáveis U-Boot injetadas (tamanho varia por dispositivo)
-- **BOOT Partition**: 512MB FAT32, contém kernel, DTB, scripts de boot
-- **ROOTFS Partition**: ext4, ocupa todo espaço restante
+### Anatomia dos arquivos de perfil (`.conf`)
 
-#### Customização via Perfil
+Cada perfil em `armbian-install-amlogic/profiles/<identificador>.conf` declara seis variáveis `CHAVE=VALOR`:
 
-Cada dispositivo define seu próprio `LINUX_START_SECTOR` (onde começa a partição BOOT):
+| Variável | Exemplo | Função no instalador |
+| :--- | :--- | :--- |
+| `BOARD_NAME` | `"ATV A5 (S905X3)"` | Nome exibido no menu de seleção e no resumo `CRITICAL WARNING` (perfis do Método 1 trazem o sufixo `(Envs Only)`). |
+| `AUTHOR` | `"Pedro Rigolin"` | Identificação de quem extraiu e validou o perfil em hardware real. |
+| `ASSET_OFFSET` | `0` ou `237568` | Deslocamento inicial de gravação do asset no disco alvo, em **setores de `512` bytes** (`0` nos Métodos 2 e 3; setor do `env` no Método 1). |
+| `LINUX_START_SECTOR` | `278528` (`136 MiB`) | Setor inicial da Partição 1 (`BOOT`), calculado com margem mínima de `+4 MiB` após o fim do asset e piso de `262144` setores (`128 MiB`). |
+| `ASSET_FILE` | `"/etc/armbian-install-amlogic/assets/uboot_atv_a5.img"` | Caminho base `.img` do asset no sistema instalado — o instalador resolve automaticamente `.img` ou `.img.gz` de forma transparente. |
+| `ASSET_SHA256` | `"a3f5..."` (64 hex) | Hash SHA-256 calculado sobre o asset **descomprimido (`.img`)**; verificado nos injetores e antes do wipe (vazio `""` apenas em testes locais de bancada). |
 
-| Perfil | LINUX_START_SECTOR | Tamanho Reserved | Método Extração |
-|--------|-------------------|------------------|-----------------|
-| HTV H8 | 262144 | 128 MB | Método 1 (Regeneração) |
-| BTV E10 | 278528 | 136 MB | Método 2 (Ampart) |
-| ATV A5 | 278528 | 136 MB | Método 2 (Ampart) |
+### Layout MBR criado no disco de destino
 
-O offset correto é determinado durante o processo de extração das variáveis U-Boot (veja [Extração de Variáveis U-Boot](#extração-de-variáveis-u-boot-hardcore-mode)).
+A sequência exata na Fase 1 (`wipe → wipefs → injeção do asset → fdisk`) produz o seguinte mapa de setores em discos `GXL` e posteriores:
 
-#### Offset de Particionamento Seguro
+```text
+Setor 0 (bytes 0..511)
+  └─ Tabela de partições DOS/MBR criada pelo fdisk (o + w)
+       │
+Setor ASSET_OFFSET .. fim do asset
+  ├─ Métodos 2 e 3: gravado a partir do setor 0 (ASSET_OFFSET=0); o setor 0 do asset vem zerado
+  │                 por higiene e depois recebe a MBR do fdisk, de modo que o bootloader começa
+  │                 efetivamente no setor 1 (0x200)
+  ├─ Método 1 (Envs Only): gravado diretamente no setor do env (ex.: setor 237568 = 116 MiB)
+  └─ Generic / Standard: nenhum asset gravado (região permanece limpa após o wipe)
+       │
+       ▼  (margem mínima de +4 MiB após o fim do asset; piso mínimo de 262144 setores = 128 MiB)
+Setor LINUX_START_SECTOR (ex.: 262144 = 128 MiB no Método 1; 278528 = 136 MiB nos Métodos 2/3/Genérico)
+  ├─ Partição 1 (p1): BOOT   — FAT32 (tipo 0x0c, bootável), 512 MiB (1048576 setores), label BOOT
+  └─ Partição 2 (p2): ROOTFS — ext4  (tipo 0x83), todo o espaço restante do disco, label ROOTFS
+```
 
-O instalador usa um **offset inicial customizado por perfil** para garantir que as partições Linux não sobrescrevam as variáveis U-Boot injetadas.
-
-**Exemplos de offsets utilizados:**
-
-| Dispositivo | Offset (setores) | Tamanho (MB) | Método / Motivo |
-|-------------|------------------|--------------|--------|
-| **HTV H8** | 262144 | 128 MB | Método 1 - Variáveis regeneradas, offset conservador |
-| **BTV E10** | 278528 | 136 MB | Método 2 - Estrutura Amlogic preservada via ampart |
-| **ATV A5** | 278528 | 136 MB | Método 2 - Estrutura Amlogic preservada via ampart |
-| **Generic** | 262144 | 128 MB | Sem perfil - Margem conservadora |
-
-**Por que o offset é necessário?**
-- Deixar espaço para as variáveis U-Boot injetadas
-- Evitar conflito com estruturas residuais do Android
-- Garantir alinhamento adequado para performance da eMMC
-- Acomodar diferentes layouts de dispositivos AMLogic
-
-**Regra de Ouro:** Cada perfil define seu `LINUX_START_SECTOR` baseado no método de extração usado (Método 1 ou 2). O instalador **nunca** começa partições Linux antes dessa posição segura.
-
-### Fluxo Interno Detalhado
-
-Este diagrama mostra o fluxo de execução interno do instalador, incluindo todas as etapas de verificação, particionamento, e injeção de variáveis:
+### Fluxo interno detalhado do `armbian-install-amlogic.sh`
 
 ```mermaid
 flowchart TD
-    A[Início] --> B{Verificar<br/>Root}
-    B -->|Não| C[Erro: Execute como root]
-    B -->|Sim| D[Listar Perfis Disponíveis]
-    D --> E[Usuário Seleciona Perfil]
-    E --> F{ENV_FILE<br/>especificado?}
-    F -->|Sim| G{Arquivo<br/>existe?}
-    F -->|Não| H[Modo Genérico: Sem Injeção]
-    G -->|Não| I[Erro: ENV_FILE não encontrado]
-    G -->|Sim| J[Detectar Boot Source]
-    H --> J
-    J --> K{SD/USB<br/>ou eMMC?}
-    K -->|eMMC| L[Erro: Já instalado na eMMC]
-    K -->|SD/USB| M[Selecionar Dispositivo Alvo]
-    M --> N[Confirmar Instalação]
-    N --> O[Wipe da eMMC]
-    O --> P{ENV_FILE<br/>existe?}
-    P -->|Sim| Q[Injetar Variáveis U-Boot]
-    P -->|Não| R[Pular Injeção]
-    Q --> S[Particionar eMMC]
-    R --> S
-    S --> T[Formatar Partições]
-    T --> U[Montar Partições]
-    U --> V[Copiar Sistema]
-    V --> W[Atualizar UUIDs]
-    W --> X[Sincronizar Dados]
-    X --> Y[Desmontar Partições]
-    Y --> Z[Instalação Completa]
-    Z --> AA[Fim]
-    C --> AA
-    I --> AA
-    L --> AA
+    A["Início (root + cd /)"] --> B["Dependências via apt + checagem de binários no PATH + flock"]
+    B --> C["Menus dialog: Disco Alvo → Perfil (.conf ou Generic / Standard) → Modo de Wipe"]
+    C --> D["Pré-validação (validate_layout): limites em setores, gzip -t e ASSET_SHA256"]
+    D --> E["Confirmação CRITICAL WARNING + desmontagem/swapoff assistidos"]
+    E --> F["Fase 1: Wipe (Auto / Full / Partial) → wipefs -a → Injeção do Asset → fdisk MBR + verificação"]
+    F --> G["Fase 2: Formatação mkfs.vfat (BOOT) e mkfs.ext4 (ROOTFS)"]
+    G --> H["Fase 3: Montagem e cópia rsync + pv de BOOT e ROOTFS"]
+    H --> I["Fase 4: Novos UUIDs em armbianEnv.txt (ou menu DTB) e /etc/fstab"]
+    I --> J["Fase 4 (cont.): reset machine-id, limpeza de MACs fixos, novas chaves SSH e INSTALLED=true"]
+    J --> K["Fase 5: sync, cleanup_mounts (findmnt), log persistente e opção de desligar"]
 ```
 
-> **Nota para Desenvolvedores**: 
-> - **Validação de perfil**: O instalador resolve o `ENV_FILE` em duas etapas: primeiro testa o caminho exato definido no `.conf` (esperado como `.img`); se não encontrado, testa o mesmo caminho com sufixo `.gz`. Se o `.gz` for encontrado, executa validação de integridade via `pigz -t` antes de prosseguir. Se nenhum dos dois existir, aborta com erro.
-> - **Injeção de variáveis**: Se o `ENV_FILE` resolvido for `.gz`, a descompressão é feita on-the-fly via `pigz -dc` em pipe direto para o `dd`. Os arquivos `.conf` sempre apontam para o `.img` — a resolução para `.gz` é transparente.
-> - **Modo Genérico**: Se `ENV_FILE` e `ENV_OFFSET` não forem definidos no perfil, o instalador desabilita injeção automaticamente mas continua a instalação.
-
-### Operações de Disco
-
-```bash
-# Wipe completo
-dd if=/dev/zero | pv | dd of=/dev/mmcblkX bs=1M oflag=direct
-
-# Criação de partições (fdisk)
-- MBR partition table
-- P1: Bootable, Type 0xC (W95 FAT32 LBA), 512MB
-- P2: Type 0x83 (Linux), restante
-
-# Formatação
-mkfs.vfat -F 32 -n BOOT /dev/mmcblkXp1
-mkfs.ext4 -F -q -L ROOTFS /dev/mmcblkXp2
-```
-
-### Cópia de Dados
-
-**BOOT Partition:**
-```bash
-rsync -rtHL --no-owner --no-group --no-perms /mnt/src_boot/ /mnt/tgt_boot/
-```
-
-**ROOTFS Partition:**
-```bash
-rsync -aAXv --delete \
-  --exclude={"/dev/*","/proc/*","/sys/*","/tmp/*","/run/*","/mnt/*","/media/*","/lost+found"} \
-  /mnt/src_root/ /mnt/tgt_root/
-```
-
-### Injeção de Variáveis U-Boot
-
-```bash
-# Asset descomprimido (.img): injeção direta
-dd if=uboot_envs_device.img of=/dev/mmcblkX bs=512 seek=$ENV_OFFSET conv=notrunc
-
-# Asset comprimido (.img.gz): descompressão on-the-fly via pigz
-pigz -dc uboot_envs_device.img.gz | dd of=/dev/mmcblkX bs=512 seek=$ENV_OFFSET conv=notrunc
-```
-
-Escreve variáveis diretamente no offset especificado (geralmente setor 0). O instalador detecta automaticamente se o asset está comprimido e escolhe o método adequado.
-
-### Atualização de Configurações
-
-1. **armbianEnv.txt**: Atualiza `rootdev=UUID=xxxx` com novo UUID
-   - Se o arquivo já existir: apenas atualiza o UUID da root
-   - Se não existir: cria do zero e solicita seleção de DTB
-2. **fstab**: Atualiza entradas BOOT e ROOTFS com novos UUIDs
-3. **DTB Selection** (apenas se armbianEnv.txt não existir): Menu interativo para selecionar o Device Tree Blob correto para o hardware
+Resumo técnico de cada etapa executada pelo script (seguindo a numeração exata registrada nos logs):
+1. **Inicialização, dependências e seleções**: posiciona o diretório de trabalho em `/` (evitando manter pontos de montagem ocupados), instala pacotes faltantes via `apt-get` (`pv`, `ncurses-bin`, `dialog`, `dosfstools`, `e2fsprogs`, `util-linux`, `fdisk`, `parted`, `rsync`, `udev` e `pigz`/`gzip`), valida todos os executáveis no `$PATH`, adquire trava exclusiva em `/tmp/armbian-install-amlogic.lock`, filtra discos elegíveis, carrega o perfil escolhido e executa `validate_layout` antes da confirmação final.
+2. **Fase 1 (`DISK WIPE & PARTITIONING`)**: executa o modo de wipe escolhido seguido de `wipefs -a`; injeta o asset em `bs=512 seek="$ASSET_OFFSET" conv=notrunc,nocreat` (via pipe `pigz -dc`/`gzip -dc` quando comprimido); cria a tabela **DOS/MBR** com `fdisk`, notifica o kernel (`partprobe` + `udevadm settle`) e confere se os setores iniciais e tamanhos relidos batem exatamente com o layout calculado.
+3. **Fase 2 (`FORMATTING`)**: formata a partição 1 em FAT32 (`mkfs.vfat -F 32 -n BOOT`) e a partição 2 em `ext4` (`mkfs.ext4 -L ROOTFS`).
+4. **Fase 3 (`MOUNTING & COPYING`)**: monta origem e destino em diretório temporário isolado e copia `BOOT` (`rsync -rtHL` compatível com FAT32) e `ROOTFS` (`rsync -aAX` preservando permissões, ACLs e atributos estendidos com barra de progresso `pv`), excluindo pseudo-sistemas de arquivos (`/dev`, `/proc`, `/sys`, `/run`, `/tmp`, `/mnt`, `/media`) e artefatos temporários.
+5. **Fase 4 (`CONFIGURATION & UUIDs`)**: lê os novos UUIDs com `blkid`; atualiza `rootdev=UUID=...` e `rootfstype=ext4` em `/boot/armbianEnv.txt` (ou abre um menu interativo de seleção de `.dtb` e gera um `armbianEnv.txt` completo com detecção automática de `soc_fixup=gxl-` se o arquivo não existir na origem); gera `/etc/fstab` (`noatime,commit=120,errors=remount-ro` na raiz `ext4` e `umask=0077` em `/boot`); marca `INSTALLED=true`; zera `/etc/machine-id` + ajusta `/var/lib/dbus/machine-id`; remove fixações herdadas de MAC Ethernet e regenera as chaves SSH do host.
+6. **Fase 5 (`FINALIZATION`)**: força `sync`, desmonta todas as partições verificando com `findmnt` em `cleanup_mounts`, arquiva a cópia persistente do log em `/var/lib/armbian-install-amlogic/logs/` (mantendo as últimas `10` execuções) e oferece `poweroff` imediato para remoção segura do pendrive/SD.
 
 ---
 
-## 🔬 Extração de Variáveis U-Boot (Hardcore Mode)
+## 📚 Documentação Técnica (Wiki) e Novos Dispositivos
 
-Esta seção é destinada a **desenvolvedores e entusiastas avançados** que desejam adicionar suporte para novos dispositivos. O processo exige conhecimentos de hardware e interface serial.
+Quer entender em profundidade como a BootROM Amlogic inicializa pela eMMC ou criar suporte para uma placa que ainda não possui perfil? A **[Wiki Técnica em Português (`docs/pt-br/`)](docs/pt-br/README.md)** documenta toda a engenharia reversa e de bancada em **11 documentos (índice + 10 capítulos)**, com espelho completo em **[Inglês em `docs/en/`](docs/en/README.md)**:
 
-### 🎯 Filosofia: "Cada Box é um Universo"
+- **Fundamentos e Preparação de Bancada (`01` a `04`)**: arquitetura `user → boot0 → boot1`, coexistência entre MBR no setor `0` e bootloader no setor `1` (cabeçalho `@AML`, caso empírico SC2 e previsão para `GXBB`), soldagem e diagnóstico UART `3.3V` (CP2102, fotos reais de PCBs e `picocom-launcher`), os 4 backups obrigatórios + opções de recuperação e o Passo 0 (`aml_autoscript` oficial da branch `main`).
+- **Três Métodos de Extração (`05` a `07`)**: **Método 1 (`Envs Only`)** com mapeamento via `tools/find_nonzero.py`, **Método 2 (`ampart --mode dclone` + remoção de chaves `AMLSECURITY`)** e **Método 3 (`reserved` zerada)** para firmwares em que a tabela proprietária oculta a partição FAT32.
+- **Perfil, Auditoria, Testes e Bônus SBC (`08` a `10`)**: montagem do `.conf` linha por linha (ciclo rápido com `ASSET_SHA256=""` e fechamento definitivo com `gzip -9`), sanitização com `tools/clean_asset.sh` (`keys`, `reserved`, `env`, `sector0`), auditoria estática com `tools/scan_asset.py --dump-env`, protocolo de validação de 3 reboots em hardware real e guia teórico bônus para **SBCs Amlogic** em partição dupla.
 
-Diferente de PCs padrão, **cada modelo de TV Box** pode ter uma arquitetura de bootloader completamente diferente:
-
-- **HTV H8:** Bootloader regenera variáveis automaticamente após wipe → Método 1
-- **BTV E10 / ATV A5:** Bootloader rígido, exige preservação da estrutura → Método 2
-- **Seu dispositivo:** Pode ser qualquer um dos casos acima
-
-**Não existe bala de prata.** Existe diagnóstico, teste e adaptação. Os métodos abaixo são **ferramentas de engenharia reversa**, não receitas fixas.
-
-### ⚠️ Pré-Requisitos Obrigatórios
-
-1. **Sistema Linux ARM funcional** rodando de pendrive/SD no dispositivo AMLogic alvo
-   - Pode ser Armbian, Debian, Ubuntu ARM, etc.
-   - Necessário para acessar a eMMC interna e executar comandos de análise/extração
-   - O sistema precisa bootar corretamente para você ter acesso shell
-   
-2. **Adaptador Serial TTL (UART)** de boa qualidade (3.3V, **NUNCA 5V!**)
-3. Habilidades com soldagem para acessar TX/RX/GND na placa
-4. Software de terminal serial (PuTTY, Minicom, picocom)
-5. **Paciência e metodologia**
-
-> **🔴 Atenção:** A interface serial UART é **obrigatória para AMBOS os métodos de extração** apresentados nesta seção. Não há como extrair e configurar variáveis U-Boot adequadamente sem acesso serial ao bootloader.
-
-**Configuração Serial Típica:**
-- Baud Rate: **115200** (padrão Amlogic) ou **1500000** (alguns modelos)
-- Data Bits: 8
-- Stop Bits: 1  
-- Parity: None
-- Flow Control: None
-
-```bash
-# Exemplo com picocom
-picocom -b 115200 /dev/ttyUSB0
-
-# Se não aparecer nada, tente baud rate alternativo
-picocom -b 1500000 /dev/ttyUSB0
-```
-
-### 🔒 Regra de Ouro: SEMPRE FAÇA BACKUP!
-
-Antes de qualquer experimento, faça backup completo da eMMC:
-
-```bash
-# Backup bit-a-bit com compressão (economiza espaço no pendrive)
-sudo dd if=/dev/mmcblkX bs=1M status=progress | gzip -c > backup_emmc_full.img.gz
-
-# Para restaurar em caso de desastre:
-# gunzip -c backup_emmc_full.img.gz | sudo dd of=/dev/mmcblkX bs=1M status=progress
-```
-
-**Por que gzip?** Um backup de 16GB vira ~2-4GB compactado, economizando muito espaço.
+**Por onde começar na Wiki:**
+- Para **portar uma TV Box / placa com bootloader de fábrica**, siga a trilha prática **`02 → 03 → 04 → método (05, 06 ou 07) → 08 → 09`**, mantendo o **[Capítulo 01](docs/pt-br/01-boot-and-layout.md)** como referência arquitetural.
+- Para **usar localmente em uma SBC Amlogic com imagem de partição dupla**, vá direto ao **[Capítulo 10 (Bônus)](docs/pt-br/10-bonus-adding-sbcs.md)** *(procedimento teórico, ainda não testado em SBC física)*.
+- Antes de abrir um Pull Request com um novo perfil, correção ou melhoria, leia o **[Guia de Contribuição (`CONTRIBUTING.md`)](CONTRIBUTING.md)**.
 
 ---
 
-### Método 1: "Wipe & Auto-Regeneration" (Exemplo: HTV H8)
+## 🩺 Logs, Diagnóstico e Solução de Problemas
 
-Este método funciona em dispositivos onde o **bootloader de fábrica** (geralmente em SPI Flash ou partições protegidas) consegue recriar suas variáveis de ambiente em um offset favorável após um wipe total.
+### Onde ficam os logs
 
-#### Passo 1: O Apagão Total
+| Componente | Caminho do arquivo de log | Observação |
+| :--- | :--- | :--- |
+| **Instalador principal (sessão atual)** | `/tmp/armbian-install-amlogic.log` | Registra variáveis de estado, discos ignorados, saída do `fdisk`, `rsync`, UUIDs e diagnóstico de MAC/SSH. |
+| **Instalador principal (histórico persistente)** | `/var/lib/armbian-install-amlogic/logs/` | Criado assim que o instalador confirma o início das escritas (mantém as últimas `10` execuções; armazenado fora de `/var/log` para sobreviver ao `armbian-ramlog`). |
+| **`install-to-system.sh`** | `/tmp/armbian-install-amlogic-installer.log` | Log detalhado da injeção em sistema Armbian em execução. |
+| **`install-to-device.sh`** | `/tmp/armbian-install-amlogic-device-installer.log` | Log detalhado da injeção direta em pendrive/cartão SD no PC. |
+| **`install-to-image.sh`** | `/tmp/armbian-install-amlogic-image-installer.log` | Log detalhado da injeção em arquivo `.img` via loop device. |
 
-Após o backup, destrua completamente a estrutura da eMMC:
+### Solução rápida de problemas comuns
 
-```bash
-# Zera TODA a eMMC (sem dó)
-sudo dd if=/dev/zero of=/dev/mmcblkX bs=1M status=progress conv=fsync
-```
+| Problema observado | Causa mais provável | Como resolver |
+| :--- | :--- | :--- |
+| `CRITICAL ERROR: command(s) not found` logo ao iniciar | Sessão root aberta com `su` (sem o hífen `-`), deixando `/sbin` e `/usr/sbin` fora do `$PATH` | Execute sempre com `sudo armbian-install-amlogic` (ou abra o shell root com `su -`). |
+| Meu disco de destino não aparece no menu (aparece em `Skipped:`) | Disco é a mídia atual do sistema, está somente leitura, sem mídia, usa setores `4Kn` (≠ `512 B`) ou excede `2 TiB` | Leia o motivo exato listado ao lado do disco em `Skipped:`; em cartões SD confira a trava física `Lock`, e na eMMC selecione o dispositivo principal `/dev/mmcblkX` (nunca `boot0`/`boot1`). |
+| Meu modelo de aparelho não aparece na lista de perfis | Ainda não há perfil validado para esse modelo (ou ele não foi marcado durante a Etapa 1 de injeção) | Confira [Dispositivos Suportados](#-dispositivos-suportados-e-modos-de-operação). Se o perfil existir, rode o injetor novamente marcando-o; se for um modelo novo, siga a [Wiki Técnica](docs/pt-br/README.md) ou abra um tópico em [GitHub Discussions](https://github.com/pedrohrigolin/armbian-install-amlogic/discussions). |
+| `Pre-flight validation failed` / `SHA-256 mismatch` | Arquivo `.img.gz` corrompido na mídia, asset modificado sem atualizar o `.conf` ou hash gerado sobre `.img.gz` em vez do `.img` | Baixe novamente o repositório ou reinjete o perfil com um dos scripts `install-to-*.sh`; se estiver criando um perfil próprio, confira o [Capítulo 08 §6](docs/pt-br/08-profile-configuration.md#6-ciclo-prático-teste-de-bancada-asset_sha256-vs-fechamento-definitivo). |
+| Injetor aborta acusando falta de espaço livre | Partição `ROOTFS` da imagem ou pendrive ainda não expandida / sem espaço suficiente para assets descomprimidos | Escolha o formato **`Compressed (.img.gz)`** e selecione apenas os perfis necessários (ou inicie o pendrive uma vez para o Armbian expandir a `ROOTFS`). |
+| Aparelho não inicia pela eMMC após instalar com `Generic / Standard` | Placa possui bootloader de fábrica travado que perdeu o ambiente `env` ou a tabela inicial durante o wipe | Inicie pelo pendrive/SD e reinstale selecionando o perfil do seu modelo (ou extraia um perfil dedicado pela [Wiki Técnica](docs/pt-br/README.md)). |
+| Rodei o `armbian-install` oficial por engano e o aparelho perdeu o boot | O instalador padrão do Armbian recria o disco em partição única `ext4`, removendo a partição FAT32 `BOOT` | Inicie novamente pelo pendrive/SD e execute `sudo armbian-install-amlogic` (instale as extras na Etapa 1 para ativar o aviso `extras/installer-warning`). |
+| Instalação interrompida no meio ou aparelho não inicia nem pela eMMC | Gravação incompleta na eMMC ou bootloader na área `user` corrompido | Conecte o pendrive/SD do Armbian, inicie por ele e execute o instalador novamente. Caso nem o pendrive inicie, consulte os procedimentos de resgate no **[Capítulo 03 §4 da Wiki](docs/pt-br/03-preparation-and-backups.md#4-opções-de-recuperação-conheça-antes-de-começar)**. |
 
-#### Passo 2: Interceptação via Serial
-
-1. **Desligue** a box da tomada
-2. **Conecte** a interface serial aos pinos TX/RX/GND
-3. **Abra** o terminal serial no PC (ex: `picocom -b 115200 /dev/ttyUSB0`)
-4. **Ligue** a box e pressione **Enter** ou **Espaço** repetidamente
-5. Você cairá no prompt do U-Boot (ex: `sc2_ah212=>` ou `=>`)
-
-#### Passo 3: Configuração das Variáveis
-
-Execute os seguintes comandos **um por vez** no prompt do U-Boot:
-
-```text
-setenv start_autoscript 'if mmcinfo; then run start_mmc_autoscript; fi; if usb start; then run start_usb_autoscript; fi; run start_emmc_autoscript'
-setenv start_emmc_autoscript 'if fatload mmc 1 1020000 emmc_autoscript; then setenv devtype "mmc"; setenv devnum 1; autoscr 1020000; fi;'
-setenv start_mmc_autoscript 'if fatload mmc 0 1020000 s905_autoscript; then setenv devtype "mmc"; setenv devnum 0; autoscr 1020000; fi;'
-setenv start_usb_autoscript 'for usbdev in 0 1 2 3; do if fatload usb ${usbdev} 1020000 s905_autoscript; then setenv devtype "usb"; setenv devnum 0; autoscr 1020000; fi; done'
-setenv bootcmd 'run start_autoscript'
-setenv upgrade_step 2
-setenv bootdelay 1
-```
-
-Salve e reinicie:
-
-```text
-saveenv
-reset
-```
-
-> **💡 Dica Importante:** Essas variáveis configuradas acima (`start_autoscript`, `start_emmc_autoscript`, etc.) são **altamente recomendadas para ambos os métodos** (Método 1 e Método 2). Elas garantem que o bootloader procure scripts de boot nas diferentes mídias (eMMC, SD/USB) na ordem correta, permitindo que o Armbian inicie adequadamente.
-
-#### Passo 4: Teste de Persistência
-
-Após o reboot, **intercepte novamente** o U-Boot e verifique:
-
-```text
-printenv
-```
-
-**Análise do resultado:**
-
-- ✅ **Variáveis presentes?** A placa passou no teste! Continue para o Passo 5.
-- ❌ **Variáveis sumiram?** O bootloader não regenera de forma confiável. Pule para o **Método 2 (Ampart)**.
-
-#### Passo 5: Boot pelo Pendrive e Análise
-
-Conecte o pendrive com Armbian e deixe o boot prosseguir. Após o sistema iniciar:
-
-**A Lógica do Diagnóstico:**  
-Como formatamos a eMMC inteira com zeros (`0x00`), **qualquer dado diferente de zero** é algo que o U-Boot gravou ao executar `saveenv`.
-
-```bash
-# Procura a string "bootcmd=" nos primeiros 138MB
-sudo hexdump -C -n 144703488 /dev/mmcblkX | grep -C 5 "bootcmd="
-```
-
-**Exemplo de saída (HTV H8):**
-
-```
-07400000  00 00 00 00 62 6f 6f 74  63 6d 64 3d 72 75 6e 20  |....bootcmd=run |
-07400010  73 74 61 72 74 5f 61 75  74 6f 73 63 72 69 70 74  |start_autoscript|
-```
-
-Note a primeira coluna: `07400000` (hexadecimal) = **116 MB** em decimal.
-
-#### Passo 6: Cálculo do Corte Preciso
-
-**⚠️ IMPORTANTE:** Não copie desde o byte 0! Extraia **apenas a região das variáveis U-Boot**, usando `skip` para pular até o offset identificado.
-
-**Cálculo baseado no exemplo (HTV H8):**
-
-1. **Offset onde começam as variáveis:** 116 MB (0x07400000 do hexdump)
-2. **Tamanho a extrair:** 8 MB (típico seguro para variáveis U-Boot)
-
-```bash
-# Extrai APENAS a região das variáveis (116MB até 116MB+8MB)
-sudo dd if=/dev/mmcblkX of=uboot_envs_htv_h8.img bs=1M skip=116 count=8 status=progress
-```
-
-**Explicação dos parâmetros:**
-- `skip=116`: Pula os primeiros 116 MB (offset onde as variáveis começam)
-- `count=8`: Extrai apenas 8 MB a partir desse ponto
-- **Resultado:** Arquivo de 8 MB contendo exatamente as variáveis U-Boot
-
-**Anote para o profile:**
-
-**1. Calcular ENV_OFFSET (em setores):**
-
-```bash
-# Fórmula: MB × 2048 = setores
-# Exemplo HTV H8: 116 MB das variáveis
-echo $((116 * 2048))  # Resultado: 237568 setores
-```
-
-- `ENV_OFFSET` = **237568** setores
-  - **Por quê?** O instalador usa `dd` com `seek=$ENV_OFFSET` para injetar o arquivo `.img` na posição correta da eMMC de destino
-  - **Conversão:** 116 MB × 2048 = 237568 setores (1 setor = 512 bytes)
-
-**2. Calcular LINUX_START_SECTOR:**
-
-**📊 Regra Condicional:**
-
-```bash
-# Fórmula base: offset_mb + tamanho_header_mb + 4 (margem)
-# Se resultado < 128 MB → usar 128 MB (mínimo seguro)
-# Se resultado ≥ 128 MB → usar o cálculo exato
-
-# Exemplo HTV H8:
-# offset_mb=116, tamanho_header=8, margem=4
-# Cálculo: 116 + 8 + 4 = 128 MB
-# Como 128 >= 128 → usar 128 MB
-
-echo $((128 * 2048))  # Resultado: 262144 setores
-```
-
-**Exemplo condicional (caso o cálculo dê < 128 MB):**
-
-```bash
-# Supondo offset_mb=50, tamanho_header=8, margem=4
-# Cálculo: 50 + 8 + 4 = 62 MB
-# Como 62 < 128 → usar 128 MB (padrão mínimo)
-
-echo $((128 * 2048))  # Resultado: 262144 setores
-```
-
-**Exemplo condicional (caso o cálculo dê > 128 MB):**
-
-```bash
-# Supondo offset_mb=120, tamanho_header=10, margem=4
-# Cálculo: 120 + 10 + 4 = 134 MB
-# Como 134 > 128 → usar 134 MB (cálculo exato)
-
-echo $((134 * 2048))  # Resultado: 274432 setores
-```
-
-- `LINUX_START_SECTOR` = **262144** setores (128 MB) → caso HTV H8
-  - **Por quê 128 MB mínimo?** Garante espaço suficiente para estruturas de bootloader e variáveis U-Boot
-  - **Margem de 4 MB:** Segurança adicional contra fragmentação/alinhamento
-  - **Lógica:** `max(128 MB, offset_mb + tamanho_header + 4)`
+Encontrou um bug ou está trabalhando no suporte a um novo dispositivo? Anexe os logs correspondentes em **[GitHub Issues](https://github.com/pedrohrigolin/armbian-install-amlogic/issues)** (para relatos de bug) ou abra uma conversa em **[GitHub Discussions](https://github.com/pedrohrigolin/armbian-install-amlogic/discussions)** (para dúvidas, testes de novos lotes/revisões e engenharia de novos perfis).
 
 ---
 
-### Método 2: "Análise Ampart" (Exemplo: BTV E10, ATV A5)
+## ❓ Perguntas Frequentes (FAQ)
 
-Este método é necessário quando o dispositivo **não regenera** variáveis de ambiente de forma confiável após wipe total.
-
-> **⚠️ Requisito:** Assim como o Método 1, este método **também requer interface serial UART** para interceptar o U-Boot e aplicar as variáveis recomendadas do Passo 3. A diferença está na estratégia de extração do arquivo.
-
-#### Instalação do Ampart
-
-A ferramenta `ampart` é específica para dispositivos Amlogic e não vem pré-instalada:
-
-```bash
-# Clone o repositório
-git clone https://github.com/7Ji/ampart.git
-cd ampart
-
-# Compile e instale
-make
-sudo make install
-
-# Verifique a instalação
-ampart --help
-```
-
-**Fonte:** [7Ji/ampart](https://github.com/7Ji/ampart)
-
-#### Passo 1: Preparação
-
-Se tentou o Método 1 e falhou, restaure o backup original:
-
-```bash
-gunzip -c backup_emmc_full.img.gz | sudo dd of=/dev/mmcblkX bs=1M status=progress
-```
-
-#### Passo 2: Executar Simulação Ampart
-
-Com o sistema **original** (ou backup restaurado) funcionando:
-
-```bash
-# Simula reorganização da tabela de partições
-sudo ampart /dev/mmcblkX --mode dclone data::-1:4
-```
-
-#### Passo 3: Análise Detalhada do Relatório
-
-O ampart exibirá uma tabela **EPT** (Extended Partition Table). Procure pelas linhas `env` e `data`:
-
-**Exemplo de saída:**
-
-```
-EPT report: 5 partitions in the table
- 0: bootloader    0 (   0.00M)        400000 (   4.00M)
- 1: reserved  400000 (   4.00M)       4000000 (  64.00M)
- 2: cache    4400000 (  68.00M)        800000 (   8.00M)
- 3: env      7400000 ( 116.00M)        800000 (   8.00M)
- 4: data     8400000 ( 132.00M)     39ba00000 (  14.43G)
-```
-
-**Interpretação Crítica:**
-
-| Partição | Offset | Tamanho | Significado |
-|----------|--------|---------|-------------|
-| `bootloader` | 0 MB | 4 MB | Bootloader primário |
-| `reserved` | 4 MB | 64 MB | Área reservada (DTB, etc.) |
-| `cache` | 68 MB | 8 MB | Cache (geralmente ignorado) |
-| **`env`** | **116 MB** | **8 MB** | **Variáveis U-Boot (CRÍTICO!)** |
-| **`data`** | **132 MB** | restante | **Início do espaço livre** |
-
-**Regra de Extração:**  
-Extraia desde o byte 0 até o **início da partição `data`** (132 MB no exemplo).
-
-```bash
-# Extrai exatamente os primeiros 132 MB (conforme relatório ampart)
-sudo dd if=/dev/mmcblkX of=uboot_envs_btv_e10.img bs=1M count=132 status=progress
-```
-
-**Anote para o profile:**
-
-**1. Calcular ENV_OFFSET:**
-
-- `ENV_OFFSET` = **0** (zero)
-  - **Por quê?** No Método 2, extraímos **desde o byte 0** (incluindo bootloader, reserved, cache, env)
-  - Durante a instalação, o `dd` injeta o arquivo inteiro desde o início da eMMC
-  - As variáveis U-Boot já estão na posição correta dentro do arquivo extraído
-
-**2. Calcular LINUX_START_SECTOR:**
-
-**📊 Regra Condicional:**
-
-```bash
-# Fórmula base: inicio_data_mb + 4 (margem)
-# Se resultado < 128 MB → usar 128 MB (mínimo seguro)
-# Se resultado ≥ 128 MB → usar o cálculo exato
-
-# Exemplo BTV E10:
-# inicio_data=132 MB (do relatório ampart), margem=4
-# Cálculo: 132 + 4 = 136 MB
-# Como 136 > 128 → usar 136 MB (cálculo exato)
-
-echo $((136 * 2048))  # Resultado: 278528 setores
-```
-
-**Exemplo condicional (caso o cálculo dê < 128 MB):**
-
-```bash
-# Supondo inicio_data=100 MB, margem=4
-# Cálculo: 100 + 4 = 104 MB
-# Como 104 < 128 → usar 128 MB (padrão mínimo)
-
-echo $((128 * 2048))  # Resultado: 262144 setores
-```
-
-- `LINUX_START_SECTOR` = **278528** setores (136 MB) → caso BTV E10
-  - **Por quê 128 MB mínimo?** Garante espaço suficiente para estruturas do Android/Amlogic preservadas
-  - **Lógica:** `max(128 MB, inicio_data_mb + 4)`
-  - **Conversão:** 136 MB × 2048 = 278528 setores
-
-#### Passo 4: Validação
-
-Para garantir que capturou corretamente:
-
-```bash
-# Verifica se existe "bootcmd" no arquivo extraído
-strings uboot_envs_btv_e10.img | grep -i "bootcmd"
-```
-
-Se encontrar strings como `bootcmd=`, `start_autoscript`, etc., a extração foi bem-sucedida!
-
-> **💡 Recomendação Importante:** Antes de finalizar a extração, é **altamente recomendado** acessar o U-Boot via serial UART e configurar as variáveis do **Passo 3: Configuração das Variáveis** (seção do Método 1). Após aplicar essas variáveis (`setenv start_autoscript`, `saveenv`, etc.), faça a extração novamente com `dd` para garantir que o arquivo `.img` contenha as configurações otimizadas de boot. Isso garante melhor compatibilidade e inicialização em diferentes mídias (SD/USB/eMMC).
+- **Dá para voltar ao Android original depois de instalar o Armbian na eMMC?**
+  Apenas se você tiver feito os backups brutos da eMMC antes de ativar o *multiboot* e antes de instalar ([Capítulo 03 §4.1](docs/pt-br/03-preparation-and-backups.md#4-opções-de-recuperação-conheça-antes-de-começar)) ou se possuir a imagem completa de fábrica (*stock ROM* no formato Amlogic) compatível com a revisão exata da sua placa para gravação via *USB Burning Tool* ([Capítulo 03 §4.2](docs/pt-br/03-preparation-and-backups.md#4-opções-de-recuperação-conheça-antes-de-começar)). Sem um desses dois recursos, não há como restaurar o Android apagado.
+- **Posso usar o mesmo pendrive para instalar o Armbian em vários aparelhos?**
+  Sim — esse é um dos casos de uso principais do projeto. Durante a Etapa 1 você pode injetar vários perfis de modelos diferentes na mesma mídia, e a cada execução na Etapa 2 o instalador zera o `/etc/machine-id`, remove fixações herdadas de endereço MAC e regenera as chaves SSH do host, garantindo que cada aparelho instalado tenha identidade própria na rede.
+- **Preciso abrir o aparelho e soldar adaptador serial UART para usar o instalador?**
+  **Não** para instalar o Armbian em modelos que já possuem perfil suportado (desde que você já consiga iniciar a mídia externa ativando o *multiboot* pelo botão de *recovery*). A conexão UART `3.3V` ([Capítulo 02](docs/pt-br/02-uart-and-serial.md)) só é obrigatória para engenheiros/contribuidores que vão extrair, auditar e validar o perfil de um modelo novo (ou diagnosticar placas onde o botão de *recovery* não atua).
+- **Posso instalar o Armbian em um SSD SATA, NVMe ou outro drive USB mantendo a eMMC sem o sistema?**
+  Sim: o menu de discos aceita `sd<X>` (SATA/USB) e `nvme<N>n<M>`, normalmente em conjunto com o modo `Generic / Standard` para não gravar assets de eMMC no disco externo. Tenha em mente, porém, que a BootROM Amlogic sempre inicia a leitura do bootloader pela ordem física de boot da placa (eMMC / SPI / SD), portanto o bootloader já presente na placa precisa estar com o *multiboot* ativo e ser capaz de localizar a partição `BOOT` na interface escolhida.
 
 ---
 
-### 📊 Comparação dos Métodos
+## 🙏 Agradecimentos
 
-| Aspecto | Método 1 (Wipe & Regen) | Método 2 (Ampart) |
-|---------|-------------------------|-------------------|
-| Complexidade | Média | Alta |
-| Arquivo Resultante | Limpo (só zeros + env) | Sujo (restos do Android) |
-| Tamanho Típico | 32-64 MB | 132 MB |
-| Requer Serial UART | ✅ Obrigatório | ✅ Obrigatório |
-| Exemplo | HTV H8 | BTV E10, ATV A5 |
+Agradecimento especial à **Receita Federal**, ao **IFSP — Campus Salto** e ao **[Projeto TVBox](https://github.com/projetotvbox)** por disponibilizarem os equipamentos, cederem empréstimos e proporcionarem a oportunidade de desenvolver este projeto.
 
-> **⚠️ Importante:** Ambos os métodos exigem interface serial UART para interceptar o U-Boot e configurar as variáveis de boot. A diferença está na estratégia de extração do arquivo de variáveis.
+Referências técnicas importantes estudadas ou utilizadas ao longo do desenvolvimento:
+- **[Armbian](https://www.armbian.com/)** — sistema base, infraestrutura `armbianEnv.txt` e convenções de imagem;
+- **[7Ji/ampart](https://github.com/7Ji/ampart)** — ferramenta e documentação técnica sobre o particionamento proprietário Amlogic (`EPT`/`MPT`/`DTB`);
+- **[Das U-Boot — Amlogic Boot Flow](https://docs.u-boot.org/en/latest/board/amlogic/boot-flow.html)** — documentação pública da ordem de busca de boot e formato de cabeçalhos Amlogic;
+- **[ophub/amlogic-s9xxx-armbian](https://github.com/ophub/amlogic-s9xxx-armbian)** e **[unifreq/openwrt_packit](https://github.com/unifreq/openwrt_packit)** — estudados como referências iniciais do ecossistema Amlogic.
 
 ---
 
-### 🔧 Conversão de Offsets (Referência Rápida)
+## 📄 Licença e Aviso Legal
 
-Esta seção é **crítica** para configurar corretamente os valores `ENV_OFFSET` e `LINUX_START_SECTOR` nos perfis de dispositivos.
+Os scripts do instalador, injetores, utilitários (`tools/`), configurações de perfis (`.conf`), componentes em `extras/` e toda a documentação deste repositório são distribuídos sob a licença **GNU General Public License v2.0 or later (`GPL-2.0-or-later`)** — consulte o texto integral em [LICENSE](LICENSE).
 
-#### Fundamentos
+*(Nota de escopo: os binários de bootloader contidos nos assets em `armbian-install-amlogic/assets/*.img.gz` permanecem regidos pelas licenças de seus respectivos detentores originais, incluindo código Das U-Boot sob GPL-2.0+ e blobs proprietários de inicialização da Amlogic.)*
 
-- **1 setor = 512 bytes**
-- **1 MB = 1024 × 1024 bytes = 1048576 bytes**
-- **1 MB = 2048 setores** (fórmula simplificada: MB × 2048)
-
-#### Conversões Essenciais
-
-**1. Hexadecimal (hexdump) → Decimal (bytes):**
-
-```bash
-# Exemplo: 0x07400000 do hexdump
-echo $((0x07400000))  # Resultado: 121634816 bytes
-```
-
-**2. Bytes → Megabytes:**
-
-```bash
-# Dividir por 1024 duas vezes (ou 1048576)
-echo $((121634816 / 1024 / 1024))  # Resultado: 116 MB
-```
-
-**3. Megabytes → Setores (MAIS IMPORTANTE!):**
-
-```bash
-# Fórmula simplificada: MB × 2048
-echo $((116 * 2048))  # Resultado: 237568 setores
-
-# Fórmula completa (MB × 1024 × 1024 / 512):
-echo $((116 * 1024 * 1024 / 512))  # Resultado: 237568 setores
-```
-
-**4. Setores → Megabytes (verificação reversa):**
-
-```bash
-# Dividir por 2048
-echo $((237568 / 2048))  # Resultado: 116 MB
-```
-
-#### Exemplos Práticos
-
-**Exemplo 1: HTV H8 (Método 1)**
-
-```bash
-# Hexdump mostra: 07400000
-# Passo 1: Hex → Decimal
-echo $((0x07400000))  # = 121634816 bytes
-
-# Passo 2: Bytes → MB
-echo $((121634816 / 1024 / 1024))  # = 116 MB
-
-# Passo 3: MB → Setores (ENV_OFFSET)
-echo $((116 * 2048))  # = 237568 setores ✅
-
-# Passo 4: LINUX_START_SECTOR (116 + 8 extraídos + 4 margem = 128 MB)
-echo $((128 * 2048))  # = 262144 setores ✅
-```
-
-**Resultado:**
-- `ENV_OFFSET=237568`
-- `LINUX_START_SECTOR=262144`
-
-**Exemplo 2: BTV E10 (Método 2 - Ampart)**
-
-```bash
-# Relatório Ampart mostra partição 'data' em 132 MB
-# ENV_OFFSET = 0 (extraímos desde o início)
-
-# LINUX_START_SECTOR: data (132 MB) + margem (4 MB) = 136 MB
-echo $((136 * 2048))  # = 278528 setores ✅
-```
-
-**Resultado:**
-- `ENV_OFFSET=0`
-- `LINUX_START_SECTOR=278528`
-
-#### Atalho para Terminal
-
-Salve este alias no seu `~/.bashrc` para conversão rápida:
-
-```bash
-# Adicione ao ~/.bashrc
-alias mb2sec='echo "Conversão MB → Setores:"; read -p "Digite MB: " mb; echo "$((mb * 2048)) setores"'
-alias hex2mb='echo "Conversão Hex → MB:"; read -p "Digite hex (ex: 0x07400000): " hex; echo "$((hex / 1024 / 1024)) MB"'
-
-# Recarregue o bashrc
-source ~/.bashrc
-
-# Uso:
-mb2sec  # Digite 116 → Resultado: 237568 setores
-hex2mb  # Digite 0x07400000 → Resultado: 116 MB
-```
-
-#### 🎯 Regra Crítica: LINUX_START_SECTOR Mínimo
-
-**Esta é a regra mais importante para garantir que o dispositivo boote corretamente:**
-
-```bash
-# Regra: LINUX_START_SECTOR = max(128 MB, cálculo_base)
-# Onde cálculo_base varia por método:
-
-# Método 1: offset_mb + tamanho_header_mb + 4
-# Método 2: inicio_data_mb + 4
-
-# Exemplos:
-# Se cálculo_base = 62 MB  → usar 128 MB (262144 setores)
-# Se cálculo_base = 128 MB → usar 128 MB (262144 setores)
-# Se cálculo_base = 136 MB → usar 136 MB (278528 setores)
-```
-
-**Por que 128 MB é o mínimo absoluto?**
-
-- Garante espaço suficiente para bootloader, partições reservadas, e variáveis U-Boot
-- Evita conflitos com estruturas residuais do sistema Android original
-- Proporciona margem de segurança contra fragmentação e desalinhamento de setores
-- Compatibilidade com a maioria dos dispositivos AMLogic S905X/X2/X3/X4
-
-**⚠️ NUNCA use valores menores que 262144 setores (128 MB) para LINUX_START_SECTOR!**
-
----
-
-## ➕ Adicionando Novos Dispositivos
-
-Após extrair as variáveis usando um dos métodos acima:
-
-### 1. Preparar Assets
-
-Copie e **comprima** o arquivo `.img` extraído para o diretório de assets:
-
-```bash
-# Copie o arquivo para o diretório de assets
-cp uboot_envs_mydevice.img armbian-install-amlogic/assets/
-
-# Comprima com máxima compressão (IMPORTANTE para o Git)
-gzip -9 armbian-install-amlogic/assets/uboot_envs_mydevice.img
-```
-
-**Por que comprimir?**  
-Arquivos `.img` excedem o limite de 100MB do GitHub. A compressão gzip reduz drasticamente o tamanho (geralmente >90%), permitindo versionamento no Git. Os usuários descompactam antes de instalar (veja seção [Preparação Inicial](#preparação-inicial)).
-
-**Resultado:** Você terá `uboot_envs_mydevice.img.gz` pronto para commit.
-
-### 2. Criar Profile
-
-Crie um novo arquivo de configuração em `armbian-install-amlogic/profiles/`:
-
-#### Exemplo Método 1 (Wipe & Regen - como HTV H8)
-
-**Cenário:** Hexdump mostrou variáveis em `0x07400000`, extraímos 8 MB.
-
-**Cálculos:**
-
-```bash
-# ENV_OFFSET: converter offset hex para setores
-echo $((0x07400000 / 1024 / 1024))  # = 116 MB
-echo $((116 * 2048))                 # = 237568 setores ✅
-
-# LINUX_START_SECTOR: aplicar regra condicional
-# Base: offset + tamanho extraído + margem = 116 + 8 + 4 = 128 MB
-# Regra: se < 128 MB → usar 128 MB, senão usar cálculo
-# Como 128 >= 128 → usar 128 MB
-echo $((128 * 2048))                 # = 262144 setores ✅
-```
-
-**Arquivo:** `armbian-install-amlogic/profiles/mydevice_method1.conf`
-
-```properties
-BOARD_NAME="My Device Method1 (S905X4)"
-AUTHOR="Your Name"
-ENV_OFFSET=237568
-ENV_FILE="/etc/armbian-install-amlogic/assets/uboot_envs_mydevice.img"
-LINUX_START_SECTOR=262144
-```
-
-> **⚠️ Importante:** O `ENV_FILE` deve sempre apontar para o caminho do `.img`, **mesmo que no diretório exista apenas o `.img.gz`**. O instalador tenta o `.img` primeiro e, se não encontrar, resolve automaticamente para o `.img.gz` correspondente. Nunca aponte para `.img.gz` diretamente no `.conf`.
-
-#### Exemplo Método 2 (Ampart - como BTV E10)
-
-**Cenário:** Ampart mostrou partição `data` começando em 132 MB, extraímos desde byte 0.
-
-**Cálculos:**
-
-```bash
-# ENV_OFFSET: Método 2 sempre usa 0 (extração desde início)
-# ENV_OFFSET = 0 ✅
-
-# LINUX_START_SECTOR: aplicar regra condicional
-# Base: início data + margem = 132 + 4 = 136 MB
-# Regra: se < 128 MB → usar 128 MB, senão usar cálculo
-# Como 136 > 128 → usar 136 MB (cálculo exato)
-echo $((136 * 2048))  # = 278528 setores ✅
-```
-
-**Arquivo:** `armbian-install-amlogic/profiles/mydevice_method2.conf`
-
-```properties
-BOARD_NAME="My Device Method2 (S905X3)"
-AUTHOR="Your Name"
-ENV_OFFSET=0
-ENV_FILE="/etc/armbian-install-amlogic/assets/uboot_envs_mydevice.img"
-LINUX_START_SECTOR=278528
-```
-
-> **⚠️ Importante:** O `ENV_FILE` deve sempre apontar para o caminho do `.img`, **mesmo que no diretório exista apenas o `.img.gz`**. O instalador tenta o `.img` primeiro e, se não encontrar, resolve automaticamente para o `.img.gz` correspondente. Nunca aponte para `.img.gz` diretamente no `.conf`.
-
-#### Validação dos Valores
-
-**Antes de salvar o profile, valide:**
-
-```bash
-# 1. ENV_OFFSET deve ser um número inteiro de setores
-# 2. LINUX_START_SECTOR deve ser maior que ENV_OFFSET (se ENV_OFFSET != 0)
-# 3. LINUX_START_SECTOR mínimo: 262144 (128 MB) - nunca menos que isso!
-# 4. LINUX_START_SECTOR típico: 262144 (128 MB) ou 278528 (136 MB)
-
-# Verificar se conversão está correta (exemplo 116 MB):
-echo $((116 * 2048))      # Deve retornar 237568
-echo $((237568 / 2048))   # Deve retornar 116 (verificação reversa)
-
-# Validar regra condicional:
-# Se seu cálculo deu < 128 MB, SEMPRE usar 128 MB (262144 setores)
-```
-
-**⚠️ Valores críticos - erros aqui resultam em:**
-- Partições sobrescrevendo variáveis U-Boot → Device não boota
-- Offsets incorretos → Bootloader não encontra variáveis → Tela preta
-- **LINUX_START_SECTOR < 128 MB → Espaço insuficiente → Falha garantida**
-
-### 3. Instalar no Sistema Armbian
-
-Com o novo perfil e asset no repositório, use o instalador para injetar no sistema rodando ou na imagem:
-
-**Via instalador (recomendado):**
-
-```bash
-# Em sistema Armbian rodando (pendrive/SD)
-sudo ./install-to-system.sh
-
-# Em imagem .img
-sudo ./install-to-image.sh /caminho/para/Armbian.img
-```
-
-O instalador apresentará o novo perfil no menu de seleção com o `BOARD_NAME` definido no `.conf`.
-
-**Manualmente** (se preferir não usar o instalador): consulte a seção [Instalação Manual](#-instalação-manual).
-
-### 4. Teste
-
-Execute o instalador e verifique se o novo perfil aparece na lista de seleção:
-
-```bash
-sudo armbian-install-amlogic
-```
-
-Se tudo estiver correto, o nome do dispositivo (`BOARD_NAME`) aparecerá no menu de seleção.
-
-> **⚡ Teste Real Obrigatório:** Não basta o perfil aparecer no menu! Execute a **instalação completa** para a eMMC e verifique se o dispositivo realmente boota corretamente. Teste:
-> - Boot bem-sucedido da eMMC
-> - Detecção correta de hardware
-> - Conectividade (Ethernet/Wi-Fi)
-> - Funcionalidade geral do sistema
-> 
-> Só considere o perfil funcional após boot real bem-sucedido!
-
-### 6. Contribua!
-
-Se o perfil funcionar perfeitamente, **contribua com o projeto!** Consulte o [Guia de Contribuição](CONTRIBUTING.md) para instruções detalhadas sobre como submeter novos perfis de dispositivos.
-
----
-
-## 📋 Logs e Debug
-
-Todos os logs são gravados em: `/tmp/armbian-install-amlogic.log`
-
-Inclui:
-- Detecção de hardware
-- Estado das partições
-- Comandos executados
-- Exit codes
-- Mensagens de erro detalhadas
-
-Para debug, execute o script e consulte o log após qualquer falha.
-
----
-
-## 💡 Notas Técnicas e Dicas Avançadas
-
-### Race Conditions em eMMC
-
-Memórias eMMC são mais lentas que SSDs. O kernel demora para criar os arquivos de dispositivo (`/dev/mmcblkXp1`) após operações de particionamento. O instalador implementa espera ativa:
-
-```bash
-partprobe /dev/mmcblkX   # Força releitura da tabela
-udevadm settle            # Aguarda estabilização do udev
-sleep 2                   # Margem adicional
-```
-
-Em dispositivos muito lentos, aumente o `sleep` para 5 segundos.
-
-### Por Que Não Usar `discard` em eMMC Barata?
-
-Muitas eMMCs de TV Box não suportam TRIM corretamente. O uso de flags `discard` no `mount` ou `mkfs` pode causar:
-- Erros de I/O durante formatação
-- Corrupção silenciosa de dados
-- Performance degradada
-
-O instalador **não usa** `discard` por padrão para máxima compatibilidade.
-
-### Diferença Entre `dd` Direct vs Buffered
-
-```bash
-# Buffered (mais rápido, mas pode não gravar imediatamente)
-dd if=file.img of=/dev/mmcblkX bs=1M
-
-# Direct (mais lento, mas garante escrita física)
-dd if=file.img of=/dev/mmcblkX bs=1M oflag=direct conv=fsync
-```
-
-O instalador usa `oflag=direct` no wipe para garantir que zeros sejam realmente escritos na eMMC, não apenas no cache.
-
-### Validação de Arquivos `.img` Extraídos
-
-Sempre valide se o arquivo de variáveis extraído contém dados relevantes:
-
-```bash
-# Verifica tamanho
-ls -lh uboot_envs_device.img
-
-# Procura strings reconhecíveis
-strings uboot_envs_device.img | grep -E "bootcmd|bootdelay|start_autoscript"
-
-# Visualiza em hex (primeiros 512 bytes)
-hexdump -C uboot_envs_device.img | head -32
-```
-
-Se o arquivo estiver vazio ou cheio de zeros, a extração falhou.
-
----
-
-## 🔧 Troubleshooting
-
-### Tela preta após instalação
-
-**Causa:** Variáveis do U-Boot incorretas, DTB errado, ou offset de partição inadequado.
-
-**Solução:**
-1. Verifique se selecionou o perfil correto do dispositivo
-2. Confirme o DTB correto para seu SoC:
-   - S905X: `meson-gxl-s905x-*.dtb`
-   - S905X2: `meson-g12a-s905x2-*.dtb`
-   - S905X3: `meson-sm1-s905x3-*.dtb`
-3. **Dispositivo novo sem perfil?** Siga a seção **Extração de Variáveis U-Boot** para criar um perfil customizado
-
-### Box não boota da eMMC (volta pro pendrive)
-
-**Causa:** Variáveis do U-Boot não foram injetadas corretamente ou arquivo `.img` está corrompido.
-
-**Solução:**
-1. Verifique se o arquivo `ENV_FILE` existe no caminho especificado no profile
-2. Valide o conteúdo do arquivo extraído:
-   ```bash
-   strings /etc/armbian-install-amlogic/assets/uboot_envs_device.img | grep -i "bootcmd"
-   ```
-3. Se vazio ou sem dados relevantes, refaça a extração via Método 1 ou 2
-
-### Falha ao montar partições
-
-**Causa:** Partições não foram criadas corretamente ou race condition (Kernel ainda não criou `/dev/mmcblkXp1`).
-
-**Solução:** 
-
-1. Verifique o log em `/tmp/armbian-install-amlogic.log`
-2. O instalador já possui proteções contra race conditions:
-   ```bash
-   partprobe /dev/mmcblkX
-   udevadm settle
-   sleep 2
-   ```
-3. Em eMMCs muito lentas, pode ser necessário aumentar o `sleep`
-
-### Variáveis U-Boot não persistem após `saveenv`
-
-**Causa:** O bootloader não tem permissão ou espaço para gravar na eMMC, ou a região de environment está corrompida.
-
-**Sintomas:**
-- Executa `saveenv` sem erros
-- Após `reset` e `printenv`, as variáveis sumiram
-
-**Solução:**
-1. **Tente desbloquear escrita:**
-   ```text
-   mmc dev 1
-   mmc info
-   ```
-   Verifique se o dispositivo não está protegido contra escrita
-
-2. **Use o Método 2 (Ampart):** Este dispositivo provavelmente não regenera variáveis de forma confiável. Restaure o backup e siga o método Ampart para preservar a estrutura original.
-
-### Sistema não inicializa da eMMC
-
-**Causa:** U-Boot ainda está configurado para boot de SD/USB.
-
-**Solução:** 
-- Execute a instalação novamente
-- Em dispositivos locked, certifique-se de usar um perfil (não genérico)
-
----
-
-## 🙏 Créditos
-
-**Este é um projeto independente**, desenvolvido do zero com objetivos e arquitetura próprios.
-
-### 🏛️ Reconhecimento Institucional
-
-Desenvolvido para o **Projeto TVBox** do **Instituto Federal de São Paulo (IFSP), Campus Salto**.
-
-O Projeto TVBox é uma iniciativa de impacto social que transforma TV Boxes apreendidas pela Receita Federal em mini PCs com Linux, promovendo:
-- Sustentabilidade através da reutilização de hardware
-- Inclusão digital em comunidades carentes
-- Capacitação técnica de estudantes
-- Redução de lixo eletrônico
-
-### 📚 Referências Técnicas
-
-Durante o desenvolvimento, os seguintes projetos foram estudados como referência técnica:
-
-- **Estudado para referência:** [ophub/amlogic-s9xxx-armbian](https://github.com/ophub/amlogic-s9xxx-armbian)
-- **Inspiração conceitual:** [unifreq/openwrt_packit](https://github.com/unifreq/openwrt_packit)
-- **Ferramenta utilizada (ampart):** [7Ji/ampart](https://github.com/7Ji/ampart)
-
----
-
-## 👥 Contribuidores
-
-### Autor Principal
-
-- **[Pedro Rigolin](https://github.com/pedrohrigolin)** - Desenvolvedor principal e mantenedor do projeto
-
-### Colaboradores
-
-Este projeto agradece a todos que contribuíram com código, documentação, testes e feedback:
-
-> Veja a lista completa de contribuidores em: [Contributors](https://github.com/projetotvbox/armbian-install-amlogic/graphs/contributors)
-
-### Como Contribuir
-
-Todas as contribuições são bem-vindas! Para saber como contribuir com o projeto, consulte nosso **[Guia de Contribuição](CONTRIBUTING.md)**.
-
-Formas de contribuir:
-- 🆕 **Adicionar suporte para novos dispositivos** (perfis e assets)
-- 🐛 **Reportar bugs** e problemas encontrados
-- 📝 **Melhorar documentação** (correções, traduções, exemplos)
-- 💻 **Contribuir com código** (features, fixes, melhorias)
-
-👉 **[Leia o guia completo de contribuição »](CONTRIBUTING.md)**
-
----
-
-## 📄 Licença
-
-Este projeto é licenciado sob a **MIT License**.
-
-```
-MIT License
-
-Copyright (c) 2026 Pedro Rigolin
-
-Developed for Projeto TVBox - Instituto Federal de São Paulo (IFSP), Campus Salto
-```
-
-Veja o arquivo [LICENSE](LICENSE) para mais detalhes.
-
-A licença MIT permite uso livre (incluindo comercial), modificação e distribuição, desde que mantidos os créditos originais.
-
----
-
-## ⚠️ Aviso Legal
-
-⚠️ **USE POR SUA CONTA E RISCO**
-
-Este instalador modifica a memória eMMC do dispositivo. Operações incorretas podem resultar em:
-- Perda total de dados
-- Dispositivo não inicializável ("brick")
-- Perda de garantia
-
-**Sempre faça backup** de dados importantes antes de usar este instalador.
-
-**Compatibilidade:** Este instalador foi desenvolvido e testado especificamente para **Armbian**. O uso com outras distribuições Linux não foi testado e pode resultar em falhas de boot ou problemas de sistema.
-
-O autor não se responsabiliza por danos ao hardware ou perda de dados.
+**Aviso legal:** Este software executa operações destrutivas de baixo nível diretamente em dispositivos de armazenamento (limpeza de setores, regravação de área de boot, particionamento e formatação). Uso incorreto, interrupção de energia ou seleção equivocada de disco/perfil pode resultar em perda irreversível de dados ou falha de inicialização (*brick*). Mantenha backups completos antes de operar sobre qualquer hardware e confira atentamente o resumo exibido antes de confirmar a instalação. O software é fornecido "no estado em que se encontra", sem garantias de qualquer natureza, sendo o uso de inteira responsabilidade do usuário.
