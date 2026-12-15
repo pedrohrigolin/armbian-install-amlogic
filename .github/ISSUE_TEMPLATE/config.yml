@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "❓ Installation & Usage Questions (Q&A)"
+    url: https://github.com/pedrohrigolin/armbian-install-amlogic/discussions/categories/q-a
+    about: Ask for help with installation, injectors, dual-partition media, DTB setup, or boot troubleshooting.
+  - name: "🔧 New Device Porting & Out-of-Scope Proposals"
+    url: https://github.com/pedrohrigolin/armbian-install-amlogic/discussions/categories/new-devices-porting
+    about: Ask before opening a PR for GXBB (1st-gen S905), SBCs, other distributions, or bench help with UART/dump analysis.
+  - name: "🧪 Hardware & Batch Reports"
+    url: https://github.com/pedrohrigolin/armbian-install-amlogic/discussions/categories/hardware-batch-reports
+    about: Share test results for official profiles on different PCB revisions, eMMC/DRAM batches, or storage setups.
