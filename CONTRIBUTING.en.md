@@ -80,6 +80,7 @@ Also update the validated devices table in all four main indexes when adding a n
 
 - **Language and terminology**: write code, comments, UI/log messages, and commit messages in **English**, using generic hardware terminology (`device`, `board`) and avoiding board-specific wording outside profiles.
 - **Static checks**: every modified shell script must pass `bash -n <script>` and `shellcheck -S warning <script>` with zero warnings; Python utilities must pass `python3 -B -m py_compile <script>`.
+- **Version synchronization (`VERSION`)**: the embedded `VERSION="..."` constant across `armbian-install-amlogic.sh`, `install-to-device.sh`, `install-to-image.sh`, and `install-to-system.sh` must remain identical to the root `VERSION` file (automatically enforced by CI alongside `--version` and `--help`).
 - **`dialog` UI and dimension clamping (`dialog_size`)**: never pass hardcoded height or width values directly to `dialog`. For every new or modified screen in the installer or the three injectors, call `dialog_size <height> <width> [list_height]` immediately beforehand and expand `"${DIALOG_SIZE[@]}"` in the `dialog` call (automatically clamping dimensions to the actual terminal size using `DIALOG_MARGIN_ROWS`/`DIALOG_MARGIN_COLS` and scaling list height proportionally). Keep the existing visual convention (`--backtitle "$BACKTITLE"` and a leading `\n` in the message body) and test rendering in an `80x24` terminal with no truncation or unexpected scrolling.
 - **Preserving safety guards**: never weaken root-disk checks, regular-file checks in `clean_asset.sh`, `validate_layout`, `ASSET_SHA256` verification, `findmnt` unmount verification in `cleanup_mounts`, or exit-status preservation in `on_exit`.
 - **Real-hardware testing**: changes affecting the eMMC installation flow must be verified on a physical device before submitting a PR.
@@ -140,6 +141,7 @@ Verified
 ## 5. Reporting Bugs and Using Discussions
 
 - **Bug reports**: open an issue in [GitHub Issues](https://github.com/pedrohrigolin/armbian-install-amlogic/issues) including:
+  - Installer/injector version (`armbian-install-amlogic --version` or `./install-to-*.sh --version`);
   - Device model, SoC, and Armbian image/version used;
   - Selected profile (or `Generic / Standard`) and wipe mode;
   - Full execution log (`/tmp/armbian-install-amlogic.log` or its persistent copy under `/var/lib/armbian-install-amlogic/logs/` for the installer; `/tmp/armbian-install-amlogic-installer.log`, `/tmp/armbian-install-amlogic-device-installer.log`, or `/tmp/armbian-install-amlogic-image-installer.log` for the injectors);

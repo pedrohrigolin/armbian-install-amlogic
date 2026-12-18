@@ -44,6 +44,53 @@ jobs:
         run: |
           python3 -B -m py_compile tools/find_nonzero.py tools/scan_asset.py
 
+      - name: Verify VERSION sync and CLI --version / --help flags
+        run: |
+          python3 -B - <<'EOF'
+          import re
+          import subprocess
+          import sys
+
+          with open("VERSION", "rb") as f:
+              raw = f.read()
+          if b"\r" in raw:
+              sys.exit("ERROR: VERSION contains CRLF")
+          expected = raw.decode("utf-8").strip()
+          if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", expected):
+              sys.exit(f"ERROR: VERSION must be SemVer X.Y.Z (got {expected!r})")
+
+          scripts = {
+              "./armbian-install-amlogic.sh": f"armbian-install-amlogic {expected}",
+              "./install-to-device.sh": f"install-to-device.sh (armbian-install-amlogic) {expected}",
+              "./install-to-image.sh": f"install-to-image.sh (armbian-install-amlogic) {expected}",
+              "./install-to-system.sh": f"install-to-system.sh (armbian-install-amlogic) {expected}",
+          }
+
+          for script, expected_out in scripts.items():
+              with open(script, encoding="utf-8") as f:
+                  m = re.search(r'^VERSION="([^"]+)"$', f.read(), re.M)
+              if not m or m.group(1) != expected:
+                  sys.exit(f"ERROR: {script} VERSION={m.group(1) if m else None!r} != {expected!r}")
+
+              for flag in ("--version", "-v", "-V"):
+                  res = subprocess.run([script, flag], capture_output=True, text=True, check=False)
+                  if res.returncode != 0 or res.stdout.strip() != expected_out:
+                      sys.exit(
+                          f"ERROR: {script} {flag} -> rc={res.returncode}, out={res.stdout.strip()!r}"
+                      )
+
+              for flag in ("--help", "-h"):
+                  res = subprocess.run([script, flag], capture_output=True, text=True, check=False)
+                  if res.returncode != 0 or expected not in res.stdout or "Usage:" not in res.stdout:
+                      sys.exit(f"ERROR: {script} {flag} failed (rc={res.returncode})")
+
+              bad = subprocess.run([script, "--invalid-option"], capture_output=True, text=True, check=False)
+              if bad.returncode == 0:
+                  sys.exit(f"ERROR: {script} --invalid-option unexpectedly exited 0")
+
+          print(f"VERSION sync and CLI flags verified ({expected}) across all 4 scripts.")
+          EOF
+
   validate-profiles-and-assets:
     name: Validate Profiles & Assets
     runs-on: ubuntu-latest

@@ -1,6 +1,6 @@
 # Armbian Installer for Amlogic Devices
 
-[![Version](https://img.shields.io/badge/Version-v2.0-purple.svg)](https://github.com/pedrohrigolin/armbian-install-amlogic)
+[![Version](https://img.shields.io/badge/Version-v2.0.0-purple.svg)](https://github.com/pedrohrigolin/armbian-install-amlogic/releases/latest)
 [![License: GPL-2.0-or-later](https://img.shields.io/badge/License-GPL--2.0--or--later-blue.svg)](LICENSE)
 [![Shell Script](https://img.shields.io/badge/Shell_Script-Bash-green.svg)](https://www.gnu.org/software/bash/)
 [![Armbian](https://img.shields.io/badge/Armbian-Focused-orange.svg)](https://www.armbian.com/)
@@ -329,6 +329,7 @@ Files under `extras/` are the only components installed outside `/usr/bin/armbia
 │   └── images/                         # Real PCB UART pinout photos
 ├── CONTRIBUTING.md / CONTRIBUTING.en.md
 ├── LICENSE                             # GNU GPL-2.0-or-later
+├── VERSION                             # Canonical SemVer version (CI-synced across all 4 scripts)
 └── README.md / README.en.md
 ```
 
@@ -410,6 +411,8 @@ Want to dive deep into how the Amlogic BootROM boots from eMMC or add support fo
 ## 🩺 Logs, Diagnostics, and Troubleshooting
 
 ### Where logs are stored
+
+To check the exact version installed on your media or in the repository at any time (without `sudo`), run `armbian-install-amlogic --version` (or `./install-to-*.sh --version`, as well as `--help`). The version is also displayed in the top `--backtitle` bar of every `dialog` screen and recorded at the start of every log file below:
 
 | Component | Log file path | Notes |
 | :--- | :--- | :--- |

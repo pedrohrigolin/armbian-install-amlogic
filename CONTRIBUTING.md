@@ -80,6 +80,7 @@ Atualize também a tabela de dispositivos validados nos quatro índices principa
 
 - **Idioma e vocabulário**: escreva código, comentários, mensagens de UI/log e mensagens de commit em **inglês**, usando terminologia genérica (`device`, `board`) e evitando referências específicas de dispositivos fora dos perfis.
 - **Análise estática**: todo script shell modificado deve passar sem erros nem avisos em `bash -n <script>` e `shellcheck -S warning <script>`; utilitários Python devem passar em `python3 -B -m py_compile <script>`.
+- **Sincronia de versão (`VERSION`)**: a constante `VERSION="..."` embutida em `armbian-install-amlogic.sh`, `install-to-device.sh`, `install-to-image.sh` e `install-to-system.sh` deve permanecer idêntica ao arquivo `VERSION` na raiz do repositório (verificado automaticamente pelo CI, junto com `--version` e `--help`).
 - **Interface `dialog` e clamp de dimensões (`dialog_size`)**: nunca passe altura ou largura fixas diretamente ao `dialog`. Em toda tela nova ou alterada no instalador ou nos três injetores, chame imediatamente antes `dialog_size <altura> <largura> [altura_lista]` e expanda `"${DIALOG_SIZE[@]}"` na chamada ao `dialog` (fazendo clamp automático ao tamanho real do terminal com `DIALOG_MARGIN_ROWS`/`DIALOG_MARGIN_COLS` e reduzindo a altura de listas proporcionalmente). Mantenha o padrão visual existente (`--backtitle "$BACKTITLE"` e `\n` inicial no texto) e teste a renderização em terminal `80x24` sem cortes nem rolagem inesperada.
 - **Preservação das travas de segurança**: nunca enfraqueça verificações de disco raiz, checagem de arquivo comum em `clean_asset.sh`, `validate_layout`, verificação de `ASSET_SHA256`, validação de desmontagem com `findmnt` em `cleanup_mounts` ou preservação de exit status em `on_exit`.
 - **Teste em hardware real**: alterações no fluxo de instalação na eMMC devem ser validadas em dispositivo físico antes da abertura do PR.
@@ -140,6 +141,7 @@ Verified
 ## 5. Reportando Bugs e Usando o Discussions
 
 - **Relatos de bug**: abra uma issue em [GitHub Issues](https://github.com/pedrohrigolin/armbian-install-amlogic/issues) informando:
+  - Versão do instalador/injetor (`armbian-install-amlogic --version` ou `./install-to-*.sh --version`);
   - Modelo do dispositivo, SoC e imagem/versão do Armbian utilizada;
   - Perfil escolhido (ou `Generic / Standard`) e modo de wipe;
   - Log completo da execução (`/tmp/armbian-install-amlogic.log` ou a cópia persistente em `/var/lib/armbian-install-amlogic/logs/` no instalador; `/tmp/armbian-install-amlogic-installer.log`, `/tmp/armbian-install-amlogic-device-installer.log` ou `/tmp/armbian-install-amlogic-image-installer.log` nos injetores);

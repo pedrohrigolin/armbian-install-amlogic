@@ -6,6 +6,49 @@
 # @uthor: Pedro Rigolin
 # ==============================================================================
 
+# Keep in sync with VERSION at the repository root (enforced by CI). Embedded here so the installed
+# script in /usr/bin reports its version on its own, without needing the repository around.
+VERSION="2.0.0"
+
+# ------------------------------------------------------------------------------
+# ARGUMENT CHECK (VERSION / HELP / ARGC)
+# Handled before the root check and cd / so a regular user can query --version
+# or --help, and a mistyped option never starts an interactive installation.
+# ------------------------------------------------------------------------------
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        -v|-V|--version)
+            if [ "$#" -gt 1 ]; then
+                echo "Usage: ${0##*/} [-h | --help | -v | --version]" >&2
+                exit 1
+            fi
+            echo "armbian-install-amlogic $VERSION"
+            exit 0
+            ;;
+        -h|--help)
+            if [ "$#" -gt 1 ]; then
+                echo "Usage: ${0##*/} [-h | --help | -v | --version]" >&2
+                exit 1
+            fi
+            echo "armbian-install-amlogic $VERSION — Armbian Installer for Amlogic Devices"
+            echo ""
+            echo "Usage: sudo ${0##*/}"
+            echo "       ${0##*/} [-h | --help | -v | --version]"
+            echo ""
+            echo "Options:"
+            echo "  -h, --help       Show this help message and exit"
+            echo "  -v, --version    Show installer version and exit"
+            exit 0
+            ;;
+        *)
+            echo "ERROR: Unknown argument: $1" >&2
+            echo "Usage: sudo ${0##*/}" >&2
+            echo "       ${0##*/} [-h | --help | -v | --version]" >&2
+            exit 1
+            ;;
+    esac
+fi
+
 # ------------------------------------------------------------------------------
 # ROOT PRIVILEGE CHECK
 # This script requires root privileges to manipulate disks and partitions.
@@ -86,6 +129,7 @@ fi
 
 MISSING_PKGS=()
 
+echo "armbian-install-amlogic v$VERSION"
 echo "Checking dependencies..."
 
 for pkg in "${DEPENDENCIES[@]}"; do
@@ -2476,6 +2520,7 @@ SCRIPT_START=$(date +%s)
 
 log_header "New Installation Session: $DATE_TIME"
 
+log "Installer version: v$VERSION"
 log "Collecting System Info..."
 log "Kernel: $(uname -r)"
 log "Uptime: $(uptime -p)"
@@ -2520,9 +2565,9 @@ lsblk -o NAME,SIZE,TYPE,MOUNTPOINT >> "$TEMP_LOG"
 log_debug "Block devices with details:"
 lsblk -o NAME,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINT >> "$TEMP_LOG" 2>/dev/null
 
-log_state "Session Variables" INSTALL_SESSION_ID GZ WORK_DIR MNT_SRC_BOOT MNT_SRC_ROOT MNT_TGT_BOOT MNT_TGT_ROOT
+log_state "Session Variables" VERSION INSTALL_SESSION_ID GZ WORK_DIR MNT_SRC_BOOT MNT_SRC_ROOT MNT_TGT_BOOT MNT_TGT_ROOT
 
-BACKTITLE="ARMBIAN INSTALLER FOR AMLogic DEVICES - UNOFFICIAL - by Pedro Rigolin"
+BACKTITLE="ARMBIAN INSTALLER FOR AMLogic DEVICES v${VERSION} - UNOFFICIAL - by Pedro Rigolin"
 
 # ------------------------------------------------------------------------------
 # DEFAULT CONFIGURATION

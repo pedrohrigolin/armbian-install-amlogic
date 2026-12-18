@@ -10,22 +10,53 @@
 # @uthor: Pedro Rigolin
 # ==============================================================================
 
+# Keep in sync with VERSION at the repository root (enforced by CI)
+VERSION="2.0.0"
+
 # ------------------------------------------------------------------------------
-# ARGUMENT CHECK (HELP / ARGC)
+# ARGUMENT CHECK (VERSION / HELP / ARGC)
+# Handled before the root check so --version and --help work without sudo.
 # ------------------------------------------------------------------------------
-if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
-    echo "Usage: $0 [block-device]"
-    echo ""
-    echo "Example: sudo $0"
-    echo "         sudo $0 /dev/sdb"
-    echo "         sudo $0 /dev/mmcblk0"
-    exit 0
-fi
+case "${1:-}" in
+    -v|-V|--version)
+        if [ "$#" -gt 1 ]; then
+            echo "Usage: $0 [-h | --help | -v | --version] [block-device]" >&2
+            exit 1
+        fi
+        echo "install-to-device.sh (armbian-install-amlogic) $VERSION"
+        exit 0
+        ;;
+    -h|--help)
+        if [ "$#" -gt 1 ]; then
+            echo "Usage: $0 [-h | --help | -v | --version] [block-device]" >&2
+            exit 1
+        fi
+        echo "install-to-device.sh (armbian-install-amlogic) $VERSION"
+        echo ""
+        echo "Usage: sudo $0 [block-device]"
+        echo "       $0 [-h | --help | -v | --version]"
+        echo ""
+        echo "Options:"
+        echo "  -h, --help       Show this help message and exit"
+        echo "  -v, --version    Show version and exit"
+        echo ""
+        echo "Example: sudo $0"
+        echo "         sudo $0 /dev/sdb"
+        echo "         sudo $0 /dev/mmcblk0"
+        exit 0
+        ;;
+    -*)
+        echo "ERROR: Unknown option: $1" >&2
+        echo "Usage: sudo $0 [block-device]" >&2
+        echo "       $0 [-h | --help | -v | --version]" >&2
+        exit 1
+        ;;
+esac
 
 if [ "$#" -gt 1 ]; then
-    echo "Usage: $0 [block-device]"
-    echo ""
-    echo "Example: sudo $0 /dev/sdb"
+    echo "Usage: sudo $0 [block-device]" >&2
+    echo "" >&2
+    echo "Example: sudo $0 /dev/sdb" >&2
     exit 1
 fi
 
@@ -77,7 +108,7 @@ DEST_ICON="/usr/share/icons/hicolor/scalable/apps/armbian-install-amlogic.svg"
 # LOGGING
 # ------------------------------------------------------------------------------
 TEMP_LOG="/tmp/armbian-install-amlogic-device-installer.log"
-BACKTITLE="ARMBIAN-INSTALL-AMLOGIC — Device Installer — by Pedro Rigolin"
+BACKTITLE="ARMBIAN-INSTALL-AMLOGIC v${VERSION} — Device Installer — by Pedro Rigolin"
 
 echo "" > "$TEMP_LOG"
 
@@ -104,6 +135,7 @@ log_header() {
 }
 
 log_header "New Device Installer Session: $(date '+%d/%m/%Y %H:%M:%S')"
+log "Injector version: v$VERSION"
 log "Script directory: $SCRIPT_DIR"
 [ -n "$ARG_DEVICE" ] && log "Device argument: $ARG_DEVICE"
 
@@ -636,6 +668,9 @@ if [ ! -f "$SRC_SCRIPT" ]; then
     log_error "Main script not found: $SRC_SCRIPT"
     exit 1
 fi
+
+SRC_SCRIPT_VERSION=$(profile_value "VERSION" "$SRC_SCRIPT")
+log "Main script version ($SRC_SCRIPT): ${SRC_SCRIPT_VERSION:+v$SRC_SCRIPT_VERSION}${SRC_SCRIPT_VERSION:-(unknown)}"
 
 if [ ! -d "$SRC_PROFILES_DIR" ]; then
     dialog_size 10 60
@@ -1453,7 +1488,12 @@ log "Creating destination directories inside device rootfs..."
 mkdir -p "$MNT_DEST_PROFILES" "$MNT_DEST_ASSETS"
 mkdir -p "$(dirname "$MNT_DEST_BIN")"
 
-log "Injecting main script: $SRC_SCRIPT -> $MNT_DEST_BIN"
+if [ -f "$MNT_DEST_BIN" ]; then
+    OLD_DEST_VERSION=$(profile_value "VERSION" "$MNT_DEST_BIN")
+    log "Existing installed script ($MNT_DEST_BIN): ${OLD_DEST_VERSION:+v$OLD_DEST_VERSION}${OLD_DEST_VERSION:-(pre-2.0.0 / unversioned)}"
+fi
+
+log "Injecting main script (${SRC_SCRIPT_VERSION:+v$SRC_SCRIPT_VERSION}${SRC_SCRIPT_VERSION:-unversioned}): $SRC_SCRIPT -> $MNT_DEST_BIN"
 cp "$SRC_SCRIPT" "$MNT_DEST_BIN" && chmod +x "$MNT_DEST_BIN"
 if [ $? -ne 0 ]; then
     dialog_size 8 55

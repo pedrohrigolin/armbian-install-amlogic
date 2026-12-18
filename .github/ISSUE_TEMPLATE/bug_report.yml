@@ -25,6 +25,15 @@ body:
       required: true
 
   - type: input
+    id: version
+    attributes:
+      label: Installer / injector version
+      description: Run `armbian-install-amlogic --version` (or `./install-to-*.sh --version`), or check the first lines of the log.
+      placeholder: "e.g., 2.0.0"
+    validations:
+      required: true
+
+  - type: input
     id: hardware
     attributes:
       label: Device model, SoC, and Armbian image version

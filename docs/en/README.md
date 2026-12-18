@@ -40,7 +40,7 @@ flowchart LR
     C03 --> M["04 + Method (05, 06 or 07)"]
     M --> C08A["08: Bench .conf (empty SHA256) + Injection"]
     C08A --> C09["09: Audit & eMMC Hardware Test"]
-    C09 -- "Failed (e.g., hidden FAT32 -> Ch. 07, reusing dump)" --> M
+    C09 -- "Failed (e.g., hidden FAT32 → Ch. 07, reusing dump)" --> M
     C09 -- "Passed (3 reboots)" --> C08B["08: Seal .img.gz + ASSET_SHA256 & re-inject"]
 ```
 
