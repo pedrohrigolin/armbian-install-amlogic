@@ -969,9 +969,9 @@ select_target_disk() {
 
     local count list_h
     count=$(( ${#DISK_MENU[@]} / 2 ))
-    list_h=$(( count > 10 ? 10 : count ))
+    list_h=$(( count < 5 ? 5 : (count > 10 ? 10 : count) ))
 
-    dialog_size $((list_h + 9)) "$DISK_MENU_W" "$list_h"
+    dialog_size $((list_h + 10)) "$DISK_MENU_W" "$list_h"
 
     TARGET_DISK=$(dialog --backtitle "$BACKTITLE" --title "Select Target Device" \
         --no-collapse --cancel-label "Exit" \

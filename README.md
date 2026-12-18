@@ -40,11 +40,15 @@ flowchart LR
 - [📋 Dispositivos Suportados e Modos de Operação](#-dispositivos-suportados-e-modos-de-operação)
   - [Perfis validados](#perfis-validados)
   - [Instalação com Perfil vs. Modo Genérico (`Generic / Standard`)](#instalação-com-perfil-vs-modo-genérico-generic--standard)
+- [💻 Compatibilidade de Software e Ambientes Testados](#-compatibilidade-de-software-e-ambientes-testados)
+  - [Compatibilidade técnica do instalador com o Armbian (pelo código e ferramentas)](#compatibilidade-técnica-do-instalador-com-o-armbian-pelo-código-e-ferramentas)
+  - [Ambientes Armbian oficialmente testados em hardware real](#ambientes-armbian-oficialmente-testados-em-hardware-real)
+  - [Compatibilidade geral dos componentes (PC Host, Injetores e `tools/`)](#compatibilidade-geral-dos-componentes-pc-host-injetores-e-tools)
+  - [Outras distribuições Linux ARM (fora do Armbian)](#outras-distribuições-linux-arm-fora-do-armbian)
 - [🔍 Contexto e Motivação](#-contexto-e-motivação)
   - [Por que o instalador oficial do Armbian falha em partição dupla](#por-que-o-instalador-oficial-do-armbian-falha-em-partição-dupla)
   - [Por que criar duas partições não basta em bootloaders travados (O papel dos Assets)](#por-que-criar-duas-partições-não-basta-em-bootloaders-travados-o-papel-dos-assets)
   - [Ecossistema de preparação da mídia Armbian](#ecossistema-de-preparação-da-mídia-armbian)
-  - [Compatibilidade e adaptação para outras distribuições](#compatibilidade-e-adaptação-para-outras-distribuições)
 - [✨ Funcionalidades e Garantias de Segurança (v2.0)](#-funcionalidades-e-garantias-de-segurança-v20)
 - [🧩 Detalhamento dos Injetores e Extras Opcionais](#-detalhamento-dos-injetores-e-extras-opcionais)
   - [Comparativo técnico dos três injetores](#comparativo-técnico-dos-três-injetores)
@@ -194,6 +198,75 @@ Todos os perfis oficiais abaixo foram extraídos, sanitizados, auditados com `to
 
 ---
 
+## 💻 Compatibilidade de Software e Ambientes Testados
+
+Abaixo estão separados **o piso técnico real exigido pelo código e pelas flags dos utilitários** (o que determina desde qual geração do Debian/Ubuntu o instalador é compatível) e **os sistemas já validados em placa física**.
+
+### Compatibilidade técnica do instalador com o Armbian (pelo código e ferramentas)
+
+#### 1. Pisos mínimos de ferramentas exigidos pelo `armbian-install-amlogic.sh`
+
+Inspeção direta de todas as construções Bash e flags de linha de comando invocadas pelo instalador principal:
+
+| Ferramenta / Pacote | Versão mínima exigida | Recurso / flag do código que define o piso | Observação técnica |
+| :--- | :--- | :--- | :--- |
+| **`util-linux`** | **`>= 2.27`** | `findmnt --mountpoint` (guarda de desmontagem em `cleanup_mounts`); `fdisk -l` com colunas `Start / End / Sectors` (`>= 2.26`); `wipefs --all --force` (`>= 2.22.2`); `lsblk -p` (`>= 2.21`); `blockdev --flushbufs` | Recursos mais novos são detectados dinamicamente e **não** elevam o piso: coluna `MOUNTPOINTS` no `lsblk` (`>= 2.37`, com fallback para `MOUNTPOINT`), `blkdiscard --force` (`>= 2.36`) e `blkdiscard -z` (`>= 2.29`, ambos testados via `--help` com fallback para `dd`). |
+| **`bash`** | **`>= 4.0`** | `mapfile`, transformação de caixa `${var^^}` / `${var,,}`, `compgen -G` e substituição de processo `< <(...)` | Não utiliza construções do Bash `4.3+` (`local -n`, `wait -n`) nem do `5.0+` (`EPOCHSECONDS`). |
+| **`coreutils`** | **GNU `>= 8.20`** *(ou **`uutils >= 0.8.0`**)* | `dd status=none` (introduzido no GNU `8.20`), `iflag=count_bytes,skip_bytes,fullblock`, `oflag=direct,seek_bytes` e `conv=notrunc,nocreat,fsync`, além de `stat -c%s`, `readlink -f`, `date +%s.%N`, `sort -k1,1nr` e `od -An -tx1` | Compatível tanto com **GNU `coreutils`** quanto com **`uutils coreutils`** em Rust (Ubuntu 25.10 / 26.04+). `numfmt --to=iec-i` (`>= 8.21`) possui fallback interno em texto puro caso não esteja disponível. |
+| **`rsync`** | **`>= 3.0.0`** | Flags `-A` (`--acls`) e `-X` (`--xattrs`) na cópia de `ROOTFS` | Presente em todas as distribuições modernas. |
+| **`dialog`** | **`>= 1.2`** | `--no-tags`, `--extra-button`, `--colors` e `--defaultno` | Todas as bases compatíveis distribuem `dialog 1.3`. |
+| **GNU `grep`** | Com PCRE (`-P`) | `grep -oP 'BOARD_NAME="\K[^"]+'` na leitura do menu de perfis | Padrão no pacote `grep` do Debian e Ubuntu (não compatível com `busybox grep`). |
+| **`openssh-client`** *(opcional)* | **`>= 7.2`** | `ssh-keygen -A -f <prefix_path>` na regeneração das chaves SSH do host | Opcional: se ausente ou se falhar, o instalador restaura automaticamente as chaves originais sem abortar a instalação. |
+
+*(Demais utilitários verificados pelo script — `awk` compatível tanto com `mawk` quanto `gawk`, `pv -n -s`, `partprobe`, `udevadm settle --timeout`, `mkfs.vfat -F 32 -n`, `mkfs.ext4 -F -q -L`, `pigz`/`gzip`, `cmp -s -n`, `dpkg-query` e `apt-get` — utilizam apenas opções clássicas anteriores aos pisos acima.)*
+
+#### 2. Equivalência por base Debian / Ubuntu no Armbian
+
+Cruzando os pisos acima com as versões oficiais dos pacotes de cada distribuição:
+
+| Família | Compatível pelo código | Versões de pacotes nas releases de corte | Incompatível / Observações |
+| :--- | :--- | :--- | :--- |
+| **Debian** | **Debian 9 (*Stretch*) em diante** (`9`, `10`, `11`, `12`, `13`) | O Debian 9 já entrega `util-linux 2.29.2`, `bash 4.4`, `coreutils 8.26`, `rsync 3.1.2`, `dialog 1.3` e `openssh 7.4p1` (todos acima do piso). | **Debian 8 (*Jessie*) não é compatível** (`util-linux 2.25.2`, sem `findmnt --mountpoint`, e `openssh 6.7`). |
+| **Ubuntu** | **Ubuntu 16.04 LTS (*Xenial*) e 18.04 LTS (*Bionic*) em diante** (`16.04`, `18.04`, `20.04`, `22.04`, `24.04`, `25.10`, `26.04`) | O Ubuntu 16.04 entrega `util-linux 2.27.1`, `bash 4.3`, `coreutils 8.25`, `rsync 3.1.1`, `dialog 1.3` e `openssh 7.2p2` (exatamente no piso); o **Ubuntu 18.04** já sobe para `util-linux 2.31.1`, `bash 4.4.18`, `coreutils 8.28` e `openssh 7.6p1`. | **Ubuntu 25.10 e 26.04 LTS (`uutils coreutils`):** essas releases substituem parte do GNU `coreutils` (`dd`, `stat`, `date`, `numfmt`, `od`, `sha256sum`, `sort`, `tr`, `readlink`) pelo `rust-coreutils` (`uutils >= 0.8.0`) — **compatibilidade validada em placa física no Ubuntu 26.04 LTS**. |
+
+#### 3. Requisitos estruturais da imagem Armbian e adaptações entre gerações
+
+- **Estrutura e arquitetura da imagem**: imagens Armbian `arm64` / `aarch64` (Minimal/CLI/Server ou Desktop `XFCE`/`GNOME`/`KDE`/`Cinnamon`) operando em **partição dupla MBR** (`p1` FAT32 `BOOT` em `/boot` + `p2` `ext4` `ROOTFS` em `/`) com `/boot/armbianEnv.txt` + `boot.scr` + scripts de [`amlogic-bootscripts-Armbian`](https://github.com/pedrohrigolin/amlogic-bootscripts-Armbian) (incluindo ativação automática de `soc_fixup=gxl-` em SoCs `GXL`/`GXBB`). Imagens padrão em partição única `ext4` devem ser convertidas antes com o [`armbian-amlogic-image-repacker`](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker) (`btrfs`/`f2fs`, GPT/UEFI na eMMC travada ou imagens sem `armbianEnv.txt` não são suportadas diretamente).
+- **Adaptação transparente entre gerações antigas e novas do Armbian**:
+  - Detecta `fdisk` por binário (incluso em `util-linux` no Ubuntu antigo vs. pacote separado no Debian 11+);
+  - Desfaz fixações de MAC Ethernet nas **três gerações de rede do Armbian**: **NetworkManager** (`cloned-mac-address=`, 2018–2024+), **`systemd-networkd`** (`MACAddress=` em `[Link]`, 2021–2024) e **Netplan** (`/etc/netplan/20-eth-fixed-mac.yaml`, introduzido em junho de 2024), além de `armbianEnv.txt`;
+  - Marca `INSTALLED=true` em `/etc/armbian-image-release`, respeita `/etc/default/armbian-motd` e guarda logs persistentes em `/var/lib/armbian-install-amlogic/logs/` (fora do `/var/log` em RAM do `armbian-ramlog`).
+
+### Ambientes Armbian oficialmente testados em hardware real
+
+Separadamente da compatibilidade técnica por código acima, os ambientes abaixo já foram **efetivamente executados e validados em placa física** (instalação completa + múltiplos ciclos de boot pela eMMC):
+
+| Base do Sistema (*Userland*) | Série do Kernel Linux | Escopo validado no teste real |
+| :--- | :--- | :--- |
+| **Debian 13 (*Trixie*)** | **`6.18.x`** | *Userland* Debian moderno (`util-linux 2.41.x`, GNU `coreutils 9.7`, `systemd` atual) + kernel mainline `6.18.x`. |
+| **Ubuntu 26.04 LTS (*Resolute*)** | **`6.18.x`** | *Userland* Ubuntu LTS com **`uutils coreutils`** (`rust-coreutils 0.8+`, `util-linux 2.41.x`) + kernel mainline `6.18.x`. |
+| **Ubuntu 24.04 LTS (*Noble*)** | **`6.18.x`** | *Userland* Ubuntu LTS (`util-linux 2.39.3`, GNU `coreutils`, stack de rede moderna) + kernel mainline `6.18.x`. |
+| **Ubuntu 20.04 LTS (*Focal*)** | **`6.18.x`** | *Userland* legado (`util-linux 2.34`, `bash 5.0`, GNU `coreutils 8.30`) combinado com kernel mainline `6.18.x`. |
+| **Ubuntu 22.04 LTS (*Jammy*)** | **`5.15.x`** | *Userland* Ubuntu LTS intermediário (`util-linux 2.37.2`) operando sobre kernel LTS `5.15.x`. |
+
+*(Demais bases compatíveis pelo código — como Ubuntu 16.04/18.04/25.10 e Debian 9/10/11/12 — atendem integralmente aos pisos de ferramentas verificados na subseção anterior, mas não passaram por bateria dedicada em placa física. Caso teste uma delas, compartilhe o relato em [GitHub Discussions](https://github.com/pedrohrigolin/armbian-install-amlogic/discussions).)*
+
+### Compatibilidade geral dos componentes (PC Host, Injetores e `tools/`)
+
+| Componente | Onde executa (SO / Distro) | Pisos técnicos verificados no código |
+| :--- | :--- | :--- |
+| **`install-to-device.sh`** | **Qualquer distribuição Linux no PC** (`x86_64`, `aarch64`, etc. — Debian, Ubuntu, Fedora, Arch, openSUSE, Mint) | **`Bash >= 4.0`** (`declare -A`, `${var,,}`), **`util-linux >= 2.27`** (`findmnt --mountpoint`, `lsblk -s`/`-p`, `blkid`, `blockdev`, `fdisk`), **`coreutils`** (GNU `>= 8.20` ou `uutils >= 0.8.0`: `stat -f -c`, `readlink -f`, `sha256sum`), `dialog >= 1.2` e `pigz`/`gzip`. Não usa `apt` nem `grep -P`. **Exclusivo para Linux** (não roda nativamente em Windows/macOS). |
+| **`install-to-image.sh`** | **Qualquer distribuição Linux no PC** (`x86_64`, `aarch64`, etc.) | **`Bash >= 4.0`** (`declare -A`, `${var,,}`), **`util-linux >= 2.21`** (`losetup -fP --show`, `blkid`, `fdisk`, `mountpoint`), **`coreutils`** (GNU `>= 8.20` ou `uutils >= 0.8.0`: `stat -f -c`, `od -An -tx1`, `sha256sum`), `dialog >= 1.2` e `pigz`/`gzip`. Não usa `apt` nem `grep -P`. **Exclusivo para Linux** *(em Windows/macOS, grave a imagem e use o `install-to-system.sh` na placa)*. |
+| **`install-to-system.sh`** | Dentro do Armbian na placa (Debian 9+ / Ubuntu 16.04+) | **`Bash >= 4.0`** (`declare -A`, `${var,,}`), `dpkg-query` + `apt-get` (instala `dialog` automaticamente se faltar), **`coreutils`** (GNU `>= 8.20` ou `uutils >= 0.8.0`: `stat -f -c`, `sha256sum`) e `pigz`/`gzip`. |
+| **`extras/`** (`motd-notice`, `installer-warning`, `.desktop`) | Dentro do Armbian (mídia viva ou sistema instalado) | `Bash`, `readlink -f`, `/usr/local/bin` antes de `/usr/bin` e `/usr/sbin` no `$PATH`, `/etc/update-motd.d/` e, para o atalho gráfico, ambiente desktop compatível com Freedesktop (`XFCE`, `GNOME`, `KDE`, `Cinnamon`). |
+| **`tools/`** (`find_nonzero.py`, `scan_asset.py`, `clean_asset.sh`) | Qualquer distribuição Linux (PC ou placa) | **`Python >= 3.6`** (uso de *f-strings*; **100% biblioteca padrão** — `argparse`, `gzip`, `os`, `re`, `struct`, `sys`, `zlib`, zero pacotes `pip`), **`Bash >= 4.0`** e **`coreutils`** (GNU `>= 8.20` ou `uutils >= 0.8.0`: `dd` com `skip_bytes`, `count_bytes`, `seek_bytes`, `fullblock`, `status=none` e `stat -c%s`). |
+
+### Outras distribuições Linux ARM (fora do Armbian)
+
+O instalador **não suporta outras distribuições prontas de fábrica** porque acopla sua etapa final às convenções do Armbian (`/boot/armbianEnv.txt`, `/etc/armbian-image-release` e limpeza dos arquivos de fixação de MAC gerados pelo primeiro boot do Armbian). Outras distribuições baseadas em Debian 9+ ou Ubuntu 16.04+ que utilizem o mesmo layout (`BOOT` FAT32 + `ROOTFS` `ext4`) podem ser adaptadas a partir deste código por desenvolvedores experientes, ajustando a geração da configuração de boot (`extlinux.conf` / `uEnv.txt` no lugar de `armbianEnv.txt`) e validando os scripts do U-Boot correspondentes.
+
+---
+
 ## 🔍 Contexto e Motivação
 
 ### Por que o instalador oficial do Armbian falha em partição dupla
@@ -228,15 +301,6 @@ Este repositório atua como a etapa final de instalação no disco interno, trab
 
 - [**`pedrohrigolin/armbian-amlogic-image-repacker`**](https://github.com/pedrohrigolin/armbian-amlogic-image-repacker) — utilitário automatizado que converte imagens oficiais padrão do Armbian (partição única `ext4`) para o formato de **partição dupla (`BOOT` FAT32 + `ROOTFS` `ext4`)** pronto para mídias USB/SD em dispositivos Amlogic;
 - [**`pedrohrigolin/amlogic-bootscripts-Armbian`**](https://github.com/pedrohrigolin/amlogic-bootscripts-Armbian) (branch `main`) — conjunto padronizado de scripts de inicialização (`aml_autoscript`, `s905_autoscript`, `emmc_autoscript`, `boot.scr` e `gxl-fixup.scr`) que habilita o *multiboot* limpo em SD, USB e eMMC.
-
-### Compatibilidade e adaptação para outras distribuições
-
-O `armbian-install-amlogic` foi projetado especificamente para o **Armbian**:
-- Espera que o sistema em execução na mídia externa já esteja montado em estrutura dupla (`BOOT` em FAT32 montado em `/boot` + `ROOTFS` em `ext4` montado em `/`);
-- Lê e atualiza `/boot/armbianEnv.txt` (`rootdev=UUID=...`, `rootfstype=ext4` e template Amlogic com seleção de DTB caso o arquivo não exista) e marca `INSTALLED=true` em `/etc/armbian-image-release`;
-- Conhece e desfaz as regras específicas de fixação de MAC Ethernet criadas pelos scripts de primeiro boot do Armbian.
-
-Outras distribuições Linux ARM baseadas em Debian ou Ubuntu que utilizem o mesmo particionamento (`FAT32 + ext4`) **podem ser adaptadas** a partir deste código, mas isso exige ajustar no script a geração do arquivo de configuração de boot da distribuição (por exemplo, `extlinux.conf` ou `uEnv.txt` no lugar de `armbianEnv.txt`) e validar a cadeia de scripts U-Boot correspondente. Para usuários finais sem experiência em U-Boot e shell scripting de baixo nível, utilize o instalador exclusivamente com imagens Armbian.
 
 ---
 

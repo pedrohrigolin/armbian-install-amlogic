@@ -1358,7 +1358,7 @@ build_disk_menu() {   # fills DISK_MENU=(tag item ...), DISK_SKIPPED=(...), DISK
 #
 # Builds the menu with build_disk_menu. When no disk is eligible it shows a
 # msgbox listing every skipped disk with its reason, so "why isn't my disk
-# listed?" is answered on screen. Otherwise it shows a `dialog --menu` (at most
+# listed?" is answered on screen. Otherwise it shows a `dialog --menu` (5 to
 # 10 rows visible, scrolling beyond that). The warning text only reminds the
 # user that the choice is destructive; nothing is written here.
 #
@@ -1398,7 +1398,7 @@ select_target_disk() {   # sets TARGET_DISK; returns 1 if cancelled or nothing t
 
     local count list_h
     count=$(( ${#DISK_MENU[@]} / 2 ))
-    list_h=$(( count > 10 ? 10 : count ))
+    list_h=$(( count < 5 ? 5 : (count > 10 ? 10 : count) ))
 
     dialog_size $((list_h + 9)) "$DISK_BOX_W" "$list_h"
 
@@ -2350,15 +2350,18 @@ wipe_fast_ranges() {
 
 # Succeeds when WIPE_WINDOW_BYTES at OFFSET read back as a uniform fill of 0x00 or 0xFF (an erased
 # flash cell reads as either one, depending on the device). Anything else, such as old data, fails.
+# Buffered reads are used instead of iflag=direct (uutils dd fails with EINVAL on O_DIRECT reads, and
+# intermediate windows are 512-byte aligned); wipe_fast_path invalidates the kernel buffer cache via
+# blockdev --flushbufs beforehand so every window comes from the physical storage.
 # Arguments: $1 - offset (bytes).
 wipe_window_is_erased() {
 
-    if dd if="$TARGET_DISK" bs=1M skip="$1" iflag=direct,skip_bytes,count_bytes count="$WIPE_WINDOW_BYTES" status=none 2>>"$TEMP_LOG" \
+    if dd if="$TARGET_DISK" bs=1M skip="$1" iflag=skip_bytes,count_bytes count="$WIPE_WINDOW_BYTES" status=none 2>>"$TEMP_LOG" \
        | cmp -s -n "$WIPE_WINDOW_BYTES" - /dev/zero; then
         return 0
     fi
 
-    dd if="$TARGET_DISK" bs=1M skip="$1" iflag=direct,skip_bytes,count_bytes count="$WIPE_WINDOW_BYTES" status=none 2>>"$TEMP_LOG" \
+    dd if="$TARGET_DISK" bs=1M skip="$1" iflag=skip_bytes,count_bytes count="$WIPE_WINDOW_BYTES" status=none 2>>"$TEMP_LOG" \
         | cmp -s -n "$WIPE_WINDOW_BYTES" - <(tr '\0' '\377' < /dev/zero | head -c "$WIPE_WINDOW_BYTES")
 
 }
@@ -2417,6 +2420,11 @@ wipe_fast_path() {
         --title "Wait" \
         --infobox "\nChecking the wipe on $TARGET_DISK...\n\nReading back samples of the disk to confirm it was erased." \
         "${DIALOG_SIZE[@]}"
+
+    if ! blockdev --flushbufs "$TARGET_DISK" >> "$TEMP_LOG" 2>&1; then
+        log_warn "blockdev --flushbufs failed on $TARGET_DISK before the wipe check: cannot confirm uncached reads."
+        return 1
+    fi
 
     wipe_verify_ranges "${@:2}"
 
